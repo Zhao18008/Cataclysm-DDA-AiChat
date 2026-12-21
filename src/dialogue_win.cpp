@@ -1,5 +1,6 @@
 #include "dialogue_win.h"
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
@@ -9,11 +10,29 @@
 #include "input_context.h"
 #include "output.h"
 #include "point.h"
+#include "string_formatter.h"
 #include "translations.h"
 #include "ui_manager.h"
 
+#if defined( TILES )
+#include <SDL2/SDL.h>
+#include "sdltiles.h"
+#endif
+
 // Height of the response section
 static const int RESPONSES_LINES = 15;
+
+// 等待网络请求时的临时状态提示（不进入对话历史）。
+// 由 npctalk.cpp 的统一等待函数设置/清除，作为临时行附加在历史区末尾（像聊天软件的「正在输入…」）；
+// 用文件级全局而非 dialogue_window 成员，避免改动 dialogue_win.h 触发大量编译单元重编。
+static std::string g_wait_status_text;
+// 上一次绘制时的状态文本：文本变化时强制重建历史视图（临时行随之刷新）
+static std::string g_last_drawn_wait_status;
+
+void dialogue_window_set_wait_status( const std::string &text )
+{
+    g_wait_status_text = text;
+}
 
 multiline_list_entry talk_data::get_entry() const
 {
@@ -29,6 +48,18 @@ dialogue_window::dialogue_window()
     history_view = std::make_unique<scrolling_text_view>( history_win );
 }
 
+dialogue_window::~dialogue_window()
+{
+    if( temporary_image != nullptr ) {
+        SDL_DestroyTexture( temporary_image );
+    }
+}
+
+bool dialogue_window::wants_character_sidebar() const
+{
+    return !is_computer && !is_not_conversation;
+}
+
 void dialogue_window::resize( ui_adaptor &ui )
 {
     const int win_beginy = TERMY > FULL_SCREEN_HEIGHT ? ( TERMY - FULL_SCREEN_HEIGHT ) / 4 : 0;
@@ -37,14 +68,177 @@ void dialogue_window::resize( ui_adaptor &ui )
     const int maxx = win_beginx ? TERMX - 2 * win_beginx : FULL_SCREEN_WIDTH;
     d_win = catacurses::newwin( maxy, maxx, point( win_beginx, win_beginy ) );
     ui.position_from_window( d_win );
-    history_win = catacurses::newwin( maxy - 1 - RESPONSES_LINES - 2 - 1, maxx - 1, point( win_beginx,
-                                      win_beginy + 2 ) );
-    resp_win = catacurses::newwin( RESPONSES_LINES - 1, maxx / 2, point( win_beginx,
-                                   win_beginy + maxy - RESPONSES_LINES ) );
+
+    sidebar_enabled = false;
+    sidebar_width = 0;
+    content_left = 0;
+    content_width = std::max( 1, maxx - 2 );
+    portrait_height_cells = 0;
+    portrait_win = catacurses::window();
+
+    // A character card needs at least 20 columns of its own and 20 columns for dialogue.
+    if( wants_character_sidebar() && maxx >= 60 ) {
+        sidebar_enabled = true;
+        sidebar_width = std::max( 20, maxx * 3 / 10 );
+        sidebar_width = std::min( sidebar_width, std::max( 0, maxx - 40 ) );
+        content_left = sidebar_width;
+        content_width = std::max( 1, maxx - content_left - 2 );
+
+        const int portrait_cols = std::max( 8, sidebar_width - 2 );
+        const int inner_width_px = std::max( 1, ( portrait_cols - 2 ) * fontwidth );
+        // Match the frame to the image's real aspect ratio when known, so the portrait
+        // fills the sidebar vertically without cropping the art.
+        const int desired_inner_height_px = ( image_tex_w > 0 && image_tex_h > 0 )
+                                            ? inner_width_px * image_tex_h / image_tex_w
+                                            : inner_width_px * 4 / 3;
+        const int max_portrait_rows = std::max( 6, maxy - 12 );
+        portrait_height_cells = std::clamp(
+                                    ( desired_inner_height_px + fontheight - 1 ) / fontheight + 2,
+                                    6, max_portrait_rows );
+
+        const point portrait_begin( win_beginx + 1, win_beginy + 2 );
+        const int inner_height_px = std::max( 1, ( portrait_height_cells - 2 ) * fontheight );
+        portrait_inner_x = ( portrait_begin.x + 1 ) * fontwidth;
+        portrait_inner_y = ( portrait_begin.y + 1 ) * fontheight;
+        portrait_inner_w = inner_width_px;
+        portrait_inner_h = inner_height_px;
+        portrait_win = catacurses::newwin( portrait_height_cells, portrait_cols, portrait_begin );
+    }
+
+    response_width = has_character_sidebar() ? std::max( 1, content_width ) :
+                     std::max( 1, maxx / 2 );
+
+    if( has_character_sidebar() ) {
+        const int usable_rows = std::max( 10, maxy - 3 );
+        const int response_rows = std::clamp( ( usable_rows * 3 + 5 ) / 10, 7,
+                                  std::max( 7, usable_rows - 6 ) );
+        separator_y = maxy - response_rows - 2;
+
+        history_win = catacurses::newwin( std::max( 1, separator_y - 2 ), content_width + 1,
+                                          point( win_beginx + content_left, win_beginy + 2 ) );
+        resp_win = catacurses::newwin( std::max( 1, maxy - separator_y - 3 ),
+                                       response_width + 1,
+                                       point( win_beginx + content_left,
+                                              win_beginy + separator_y + 2 ) );
+    } else {
+        separator_y = maxy - 1 - RESPONSES_LINES - 1;
+        history_win = catacurses::newwin( maxy - 1 - RESPONSES_LINES - 2 - 1, maxx - 1,
+                                          point( win_beginx, win_beginy + 2 ) );
+        resp_win = catacurses::newwin( RESPONSES_LINES - 1, response_width,
+                                       point( win_beginx, win_beginy + maxy - RESPONSES_LINES ) );
+    }
 
     // Reset size-dependant state
     update_history_view = true;
     responses_list->fold_entries();
+}
+
+void dialogue_window::draw_character_sidebar( const std::string &npc_name )
+{
+    if( !has_character_sidebar() || sidebar_width <= 0 ) {
+        return;
+    }
+
+    if( portrait_win ) {
+        werase( portrait_win );
+        draw_border( portrait_win );
+        // 表情名写在边框顶行：立绘从内部第 1 行开始铺，盖不到这一行。
+        int label_end = 1;
+        if( !expression_label.empty() ) {
+            const int label_width = std::max( 1, getmaxx( portrait_win ) - 2 );
+            trim_and_print( portrait_win, point( 1, 0 ), label_width, c_white, expression_label );
+            label_end = 1 + utf8_width( expression_label );
+        }
+        // 士气档位右对齐画在同一行右侧；空间不足时跳过，避免压住表情名。
+        if( !expression_mood.empty() ) {
+            const int mood_w = utf8_width( expression_mood );
+            const int mood_x = getmaxx( portrait_win ) - 2 - mood_w;
+            if( mood_x > label_end + 1 ) {
+                trim_and_print( portrait_win, point( mood_x, 0 ), mood_w, expression_mood_color,
+                                expression_mood );
+            }
+        }
+    }
+
+    int text_y = 2 + portrait_height_cells + 1;
+    const int text_width = std::max( 1, sidebar_width - 4 );
+    if( text_y < getmaxy( d_win ) - 1 ) {
+        trim_and_print( d_win, point( 2, text_y ), text_width, c_white, npc_name );
+        ++text_y;
+    }
+    if( has_affection_score && text_y < getmaxy( d_win ) - 1 ) {
+        std::string relationship = _( "漠不关心" );
+        nc_color relationship_color = c_light_gray;
+        if( affection_score_value <= -60 ) {
+            relationship = _( "憎恨" );
+            relationship_color = c_red;
+        } else if( affection_score_value <= -40 ) {
+            relationship = _( "厌恶" );
+            relationship_color = c_light_red;
+        } else if( affection_score_value <= -20 ) {
+            relationship = _( "反感" );
+            relationship_color = c_yellow;
+        } else if( affection_score_value >= 60 ) {
+            relationship = _( "充满爱意" );
+            relationship_color = c_pink;
+        } else if( affection_score_value >= 40 ) {
+            relationship = _( "信任" );
+            relationship_color = c_cyan;
+        } else if( affection_score_value >= 20 ) {
+            relationship = _( "友好" );
+            relationship_color = c_light_green;
+        }
+        trim_and_print( d_win, point( 2, text_y ), text_width, relationship_color,
+                        string_format( "关系: %s", relationship ) );
+        ++text_y;
+    }
+
+    // 原先这里空出一行，恰好把最后一行的可用高度吃掉，导致 F 自由对话被
+    // text_y < getmaxy( d_win ) - 1 跳过。F 放在动作列表首位，矮窗口下也不会被截断。
+    input_context ctxt( "DIALOGUE_CHOOSE_RESPONSE" );
+    nc_color cur_color = c_magenta;
+    std::string formatted_text;
+
+    // 动作键两列排布：窗口较矮时单列会把最后几项挤出侧栏底部（越界守卫会静默跳过，
+    // 玩家就看不到入口）。两列把 7 项压到 4 行；侧栏过窄放不下两列时自动回退单列。
+    struct sidebar_action {
+        const char *action;
+        const char *label;
+    };
+    static const sidebar_action actions[] = {
+        { "AI_FREE_CHAT", "自由对话" },
+        { "LOOK_AT", "Look at" },
+        { "SIZE_UP_STATS", "Size up stats" },
+        { "ASSESS_PERSONALITY", "Assess personality" },
+        { "YELL", "Yell" },
+        { "CHECK_OPINION", "Check opinion" },
+        { "AI_COMPRESS_MEMORY", "整理记忆" },
+        { "AI_JOURNAL_SUMMARY", "总结经历" },
+        { "CYCLE_NPC_DISPLAY", "切换表情" }, // 仅在有表情包时显示，见下方 count 计算
+    };
+    // 无表情包时不显示 C 提示，按键也无反应。
+    const int action_count = static_cast<int>( sizeof( actions ) / sizeof( actions[0] ) )
+                             - ( expression_label.empty() ? 1 : 0 );
+    int col_width = 0;
+    for( int i = 0; i < action_count; ++i ) {
+        // 热键标记形如「F: 」，宽度 = 键名 + 2（冒号空格）
+        const int w = utf8_width( ctxt.get_desc( actions[i].action, 1 ) ) + 2 +
+                      utf8_width( _( actions[i].label ) );
+        col_width = std::max( col_width, w );
+    }
+    col_width += 2;   // 列间距
+    const int cols = ( col_width * 2 <= text_width ) ? 2 : 1;
+    for( int i = 0; i < action_count; ++i ) {
+        const int row = ( cols == 2 ) ? i / 2 : i;
+        const int y = text_y + row;
+        if( y >= getmaxy( d_win ) - 1 ) {
+            continue;
+        }
+        const int x = 2 + ( cols == 2 ? ( i % 2 ) * col_width : 0 );
+        formatted_text = formatted_hotkey( ctxt.get_desc( actions[i].action, 1 ), cur_color )
+                         .append( _( actions[i].label ) );
+        print_colored_text( d_win, point( x, y ), cur_color, c_magenta, formatted_text );
+    }
 }
 
 void dialogue_window::draw( const std::string &npc_name )
@@ -60,41 +254,64 @@ void dialogue_window::draw( const std::string &npc_name )
     input_context ctxt( "DIALOGUE_CHOOSE_RESPONSE" );
     if( debug_mode ) {
         for( const std::string &line : responses_debug ) {
-            ycurrent += fold_and_print( d_win, point( actions_xoffset, ycurrent - 1 ), xmid - 4, c_yellow,
-                                        line );
+            ycurrent += fold_and_print( d_win, point( actions_xoffset, ycurrent - 1 ), xmid - 4,
+                                        c_yellow, line );
         }
     } else {
         if( !is_computer && !is_not_conversation ) {
-            std::string formatted_text = formatted_hotkey( ctxt.get_desc( "LOOK_AT", 1 ),
-                                         cur_color ).append( _( "Look at" ) );
-            print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
-                                formatted_text );
-            ++ycurrent;
-            formatted_text = formatted_hotkey( ctxt.get_desc( "SIZE_UP_STATS", 1 ),
-                                               cur_color ).append( _( "Size up stats" ) );
-            print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
-                                formatted_text );
-            ++ycurrent;
-            formatted_text = formatted_hotkey( ctxt.get_desc( "ASSESS_PERSONALITY", 1 ),
-                                               cur_color ).append( _( "Assess personality" ) );
-            print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
-                                formatted_text );
-            ++ycurrent;
-            formatted_text = formatted_hotkey( ctxt.get_desc( "YELL", 1 ), cur_color ).append( _( "Yell" ) );
-            print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
-                                formatted_text );
-            ++ycurrent;
-            formatted_text = formatted_hotkey( ctxt.get_desc( "CHECK_OPINION", 1 ),
-                                               cur_color ).append( _( "Check opinion" ) );
-            print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
-                                formatted_text );
+            if( has_character_sidebar() ) {
+                draw_character_sidebar( npc_name );
+            } else {
+                std::string formatted_text = formatted_hotkey( ctxt.get_desc( "LOOK_AT", 1 ),
+                                             cur_color ).append( _( "Look at" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+                ++ycurrent;
+                formatted_text = formatted_hotkey( ctxt.get_desc( "SIZE_UP_STATS", 1 ),
+                                                   cur_color ).append( _( "Size up stats" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+                ++ycurrent;
+                formatted_text = formatted_hotkey( ctxt.get_desc( "ASSESS_PERSONALITY", 1 ),
+                                                   cur_color ).append( _( "Assess personality" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+                ++ycurrent;
+                formatted_text = formatted_hotkey( ctxt.get_desc( "YELL", 1 ), cur_color ).append( _(
+                                                       "Yell" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+                ++ycurrent;
+                formatted_text = formatted_hotkey( ctxt.get_desc( "CHECK_OPINION", 1 ),
+                                                   cur_color ).append( _( "Check opinion" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+                ++ycurrent;
+                formatted_text = formatted_hotkey( ctxt.get_desc( "AI_FREE_CHAT", 1 ),
+                                                   cur_color ).append( _( "自由对话" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+                ++ycurrent;
+                formatted_text = formatted_hotkey( ctxt.get_desc( "AI_COMPRESS_MEMORY", 1 ),
+                                                   cur_color ).append( _( "整理记忆" ) );
+                print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                    formatted_text );
+            }
         }
     }
 
     wnoutrefresh( d_win );
+    if( portrait_win ) {
+        wnoutrefresh( portrait_win );
+    }
 
     responses_list->print_entries();
 
+    // 等待状态行变化（出现/秒数更新/消失）时重建历史视图，让临时行即时刷新
+    if( g_last_drawn_wait_status != g_wait_status_text ) {
+        g_last_drawn_wait_status = g_wait_status_text;
+        update_history_view = true;
+    }
     if( update_history_view ) {
         update_history_view = false;
         const int newindex = history.size() - num_lines_highlighted;
@@ -103,10 +320,56 @@ void dialogue_window::draw( const std::string &npc_name )
             nc_color col = ( i >= newindex ) ? history[i].color : c_light_gray;
             assembled += colorize( history[i].text, col ).append( "\n" );
         }
+        // 临时等待状态行：只拼在渲染文本末尾，不写入 history 数组（不进存档/记忆/日志）
+        if( !g_wait_status_text.empty() ) {
+            assembled += colorize( g_wait_status_text, c_yellow ).append( "\n" );
+        }
 
         history_view->set_text( assembled, false );
     }
     history_view->draw( c_light_gray );
+
+#if defined( TILES )
+    if( image ) {
+        draw_static_portrait();
+    }
+#endif
+}
+
+void dialogue_window::draw_static_portrait() const
+{
+#if defined( TILES )
+    if( !image || portrait_inner_w <= 0 || portrait_inner_h <= 0 ) {
+        return;
+    }
+
+    const SDL_Renderer_Ptr &renderer = get_sdl_renderer();
+    if( !renderer ) {
+        return;
+    }
+
+    int texture_width = 0;
+    int texture_height = 0;
+    if( SDL_QueryTexture( image, nullptr, nullptr, &texture_width, &texture_height ) != 0 ||
+        texture_width <= 0 || texture_height <= 0 ) {
+        return;
+    }
+
+    SDL_Rect source = { 0, 0, texture_width, texture_height };
+    SDL_Rect dest = { portrait_inner_x, portrait_inner_y, portrait_inner_w, portrait_inner_h };
+
+    const long long lhs = static_cast<long long>( texture_width ) * dest.h;
+    const long long rhs = static_cast<long long>( texture_height ) * dest.w;
+    if( lhs > rhs ) {
+        source.w = std::max( 1, texture_height * dest.w / dest.h );
+        source.x = ( texture_width - source.w ) / 2;
+    } else if( lhs < rhs ) {
+        source.h = std::max( 1, texture_width * dest.h / dest.w );
+        source.y = ( texture_height - source.h ) / 3;
+    }
+
+    SDL_RenderCopy( renderer.get(), image, &source, &dest );
+#endif
 }
 
 void dialogue_window::handle_scrolling( std::string &action, input_context &ctxt )
@@ -131,6 +394,64 @@ void dialogue_window::set_up_scrolling( input_context &ctxt ) const
     responses_list->set_up_navigation( ctxt );
 }
 
+void dialogue_window::update_image_aspect( SDL_Texture *tex )
+{
+    image_tex_w = 0;
+    image_tex_h = 0;
+#if defined( TILES )
+    if( tex != nullptr ) {
+        SDL_QueryTexture( tex, nullptr, nullptr, &image_tex_w, &image_tex_h );
+    }
+#else
+    ( void )tex;
+#endif
+}
+
+void dialogue_window::set_image( SDL_Texture *new_image )
+{
+    reset_temporary_image();
+    base_image = new_image;
+    image = new_image;
+    update_image_aspect( new_image );
+}
+
+void dialogue_window::set_temporary_image( SDL_Texture *new_image )
+{
+    if( temporary_image != nullptr && temporary_image != new_image ) {
+        SDL_DestroyTexture( temporary_image );
+    }
+    temporary_image = new_image;
+    image = temporary_image;
+    update_image_aspect( new_image );
+}
+
+void dialogue_window::reset_temporary_image()
+{
+    if( temporary_image != nullptr ) {
+        SDL_DestroyTexture( temporary_image );
+        temporary_image = nullptr;
+    }
+    image = base_image;
+    update_image_aspect( base_image );
+}
+
+void dialogue_window::set_expression_label( const std::string &label )
+{
+    expression_label = label;
+}
+
+void dialogue_window::set_expression_mood( const std::string &mood, nc_color color )
+{
+    expression_mood = mood;
+    expression_mood_color = color;
+}
+
+void dialogue_window::set_affection_score( const int score )
+{
+    affection_score_value = std::clamp( score, -100, 100 );
+    has_affection_score = true;
+}
+
 void dialogue_window::add_to_history( const std::string &text, const std::string &speaker_name,
                                       nc_color speaker_color )
 {
@@ -152,7 +473,9 @@ void dialogue_window::add_to_history( const std::string &text, nc_color color )
 
 void dialogue_window::add_history_separator()
 {
-    add_to_history( "", default_color() );
+    if( !history.empty() && !history.back().text.empty() ) {
+        add_to_history( "", default_color() );
+    }
 }
 
 void dialogue_window::clear_history_highlights()
@@ -168,39 +491,54 @@ nc_color dialogue_window::default_color() const
 void dialogue_window::print_header( const std::string &name ) const
 {
     draw_border( d_win );
-    if( is_computer ) {
-        mvwprintz( d_win, point( 2, 1 ), default_color(), _( "Interaction: %s" ), name );
-    } else if( !is_not_conversation ) {
-        mvwprintz( d_win, point( 2, 1 ), default_color(), _( "Dialogue: %s" ), name );
-    }
     const int xmax = getmaxx( d_win );
-    int x_debug = 15 + utf8_width( name );
     const int ymax = getmaxy( d_win );
-    const int ybar = ymax - 1 - RESPONSES_LINES - 1;
+    const int ybar = separator_y;
+    if( sidebar_width > 0 ) {
+        mvwvline( d_win, point( sidebar_width, 1 ), LINE_XOXO, ymax - 2 );
+        mvwputch( d_win, point( sidebar_width, 0 ), BORDER_COLOR, LINE_OXXX );
+        mvwputch( d_win, point( sidebar_width, ymax - 1 ), BORDER_COLOR, LINE_XXOX );
+    }
+
+    const int header_x = content_left + 2;
+    if( is_computer ) {
+        mvwprintz( d_win, point( header_x, 1 ), default_color(), _( "Interaction: %s" ), name );
+    } else if( !is_not_conversation && !has_character_sidebar() ) {
+        mvwprintz( d_win, point( header_x, 1 ), default_color(), _( "Dialogue: %s" ), name );
+    }
+    int x_debug = header_x + 12 + utf8_width( name );
     const int flag_count = 5;
     std::array<bool, flag_count> debug_flags = { show_dynamic_line_conditionals, show_response_conditionals, show_dynamic_line_effects, show_response_effects, show_all_responses };
     std::array<std::string, flag_count> debug_show_toggle = { "DL_COND", "RESP_COND", "DL_EFF", "RESP_EFF", "ALL_RESP" };
     if( debug_mode ) {
         for( int i = 0; i < flag_count; i++ ) {
-            mvwprintz( d_win, point( x_debug, 1 ), debug_flags[i] ? c_yellow : c_brown, debug_show_toggle[i] );
+            mvwprintz( d_win, point( x_debug, 1 ), debug_flags[i] ? c_yellow : c_brown,
+                       debug_show_toggle[i] );
             x_debug += utf8_width( debug_show_toggle[i] ) + 1;
         }
         x_debug += 2;
         mvwprintz( d_win, point( x_debug, 1 ), default_color(), "talk_topic: " + debug_topic_name );
     }
 
-    // Horizontal bar dividing history and responses
-    wattron( d_win, BORDER_COLOR );
-    mvwaddch( d_win, point( 0, ybar ), LINE_XXXO );
-    mvwhline( d_win, point( 1, ybar ), LINE_OXOX, xmax - 1 );
-    mvwaddch( d_win, point( xmax - 1, ybar ), LINE_XOXX );
-    wattroff( d_win, BORDER_COLOR );
-    if( is_computer ) {
-        mvwprintz( d_win, point( 2, ybar + 1 ), default_color(), _( "Your input:" ) );
-    } else if( is_not_conversation ) {
-        mvwprintz( d_win, point( 2, ybar + 1 ), default_color(), _( "What do you do?" ) );
+    // Horizontal bar dividing history and responses.
+    if( sidebar_width > 0 ) {
+        mvwputch( d_win, point( sidebar_width, ybar ), BORDER_COLOR, LINE_XXXX );
+        mvwhline( d_win, point( sidebar_width + 1, ybar ), LINE_OXOX,
+                   std::max( 0, xmax - sidebar_width - 2 ) );
+        mvwputch( d_win, point( xmax - 1, ybar ), BORDER_COLOR, LINE_XOXX );
     } else {
-        mvwprintz( d_win, point( 2, ybar + 1 ), default_color(), _( "Your response:" ) );
+        wattron( d_win, BORDER_COLOR );
+        mvwaddch( d_win, point( 0, ybar ), LINE_XXXO );
+        mvwhline( d_win, point( 1, ybar ), LINE_OXOX, xmax - 1 );
+        mvwaddch( d_win, point( xmax - 1, ybar ), LINE_XOXX );
+        wattroff( d_win, BORDER_COLOR );
+    }
+    if( is_computer ) {
+        mvwprintz( d_win, point( header_x, ybar + 1 ), default_color(), _( "Your input:" ) );
+    } else if( is_not_conversation ) {
+        mvwprintz( d_win, point( header_x, ybar + 1 ), default_color(), _( "What do you do?" ) );
+    } else {
+        mvwprintz( d_win, point( header_x, ybar + 1 ), default_color(), _( "Your response:" ) );
     }
 }
 

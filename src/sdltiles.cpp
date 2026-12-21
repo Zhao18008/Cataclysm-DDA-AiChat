@@ -33,6 +33,7 @@
 #endif
 #endif
 
+#include "ai_context.h"
 #include "avatar.h"
 #include "cached_options.h"
 #include "cata_assert.h"
@@ -58,8 +59,10 @@
 #include "map_extras.h"
 #include "mapbuffer.h"
 #include "mission.h"
+#include "mod_manager.h"
 #include "npc.h"
 #include "options.h"
+#include "rng.h"
 #include "output.h"
 #include "overmap.h"
 #include "overmap_ui.h"
@@ -74,6 +77,7 @@
 #include "uistate.h"
 #include "ui_manager.h"
 #include "wcwidth.h"
+#include "worldfactory.h"
 #include "cata_imgui.h"
 
 std::unique_ptr<cataimgui::client> imclient;
@@ -97,7 +101,6 @@ std::unique_ptr<cataimgui::client> imclient;
 #include "map.h"
 #include "vehicle.h"
 #include "vpart_position.h"
-#include "worldfactory.h"
 #endif
 
 #if defined(EMSCRIPTEN)
@@ -535,6 +538,445 @@ SDL_Rect get_android_render_rect( float DisplayBufferWidth, float DisplayBufferH
 }
 
 #endif
+
+static SDL_Texture *load_character_picture( const cata_path &path )
+{
+    if( !file_exist( path ) ) {
+        return nullptr;
+    }
+    const std::string image_path = path.get_unrelative_path().u8string();
+    SDL_Texture *texture = IMG_LoadTexture( renderer.get(), image_path.c_str() );
+    if( texture != nullptr ) {
+        SDL_SetTextureScaleMode( texture, SDL_ScaleModeLinear );
+    }
+    return texture;
+}
+
+// 多表情立绘：目录即注册表。
+// 目录名 = 角色名（portrait_id 或显示名），文件名 = <任意表情词>_<编号>.png。
+// 代码只认末尾 _(\d+)\.png$ 的数字，表情词不参与匹配，可随意改名/翻译/增删。
+
+// 从文件名取编号，支持两种格式（前缀优先）：
+//   编号_表情.png      → 1_射命丸·文_半睁眼微笑.png（开头数字到第一个 '_'）
+//   表情_编号.png      → 射命丸·文_开心_6.png（最后一个 '_' 到扩展名）
+// 多字节注意：只按字节找 ASCII '.' 和 '_'，再整串比 ".png"，不用 find_first_of。
+static int expression_slot_from_filename( const std::string &filename )
+{
+    static const std::string ext = ".png";
+    if( filename.size() <= ext.size() ) {
+        return -1;
+    }
+    if( filename.compare( filename.size() - ext.size(), ext.size(), ext ) != 0 ) {
+        return -1;
+    }
+    const size_t dot = filename.size() - ext.size();
+
+    // 格式一：开头数字 + '_'。取第一个 '_' 之前的数字串。
+    const size_t first_us = filename.find( '_' );
+    if( first_us != std::string::npos && first_us > 0 && first_us < dot ) {
+        const std::string digits = filename.substr( 0, first_us );
+        bool all_digits = true;
+        for( const char ch : digits ) {
+            if( ch < '0' || ch > '9' ) {
+                all_digits = false;
+                break;
+            }
+        }
+        if( all_digits ) {
+            try {
+                return std::stoi( digits );
+            } catch( const std::exception & ) {
+                return -1;
+            }
+        }
+    }
+
+    // 格式二：末尾 '_' + 数字。取最后一个 '_' 到扩展名之前的数字串。
+    const size_t underscore = filename.rfind( '_', dot - 1 );
+    if( underscore == std::string::npos || underscore + 1 >= dot ) {
+        return -1;
+    }
+    const std::string digits = filename.substr( underscore + 1, dot - underscore - 1 );
+    if( digits.empty() ) {
+        return -1;
+    }
+    for( const char ch : digits ) {
+        if( ch < '0' || ch > '9' ) {
+            return -1;
+        }
+    }
+    // 编号不封顶、不要求连续、不从 1 开始；int 范围内合法
+    try {
+        return std::stoi( digits );
+    } catch( const std::exception & ) {
+        return -1;
+    }
+}
+
+// 一个角色的表情包：真实所在目录 + 编号到文件名的映射（按数值排序）。
+struct character_expression_pack {
+    cata_path dir;
+    std::map<int, std::string> files;
+    bool empty() const {
+        return files.empty();
+    }
+};
+
+// 扫描单个角色目录。目录不存在时 get_files_from_path 返回空，无需单独判断。
+// 重复编号取字典序靠前者（get_files_from_path 已按字典序返回，emplace 保留首个）。
+static character_expression_pack scan_expression_files( const cata_path &dir )
+{
+    character_expression_pack pack;
+    pack.dir = dir;
+    for( const cata_path &file : get_files_from_path( std::string( ".png" ), dir, false, true ) ) {
+        const std::string filename = file.get_unrelative_path().filename().u8string();
+        const int slot = expression_slot_from_filename( filename );
+        if( slot >= 0 ) {
+            pack.files.emplace( slot, filename );
+        }
+    }
+    return pack;
+}
+
+// 按 mod 倒序 → gfx 的顺序查找角色的表情包，命中第一个非空目录即返回。
+// 不缓存：只在对话开始时扫描，改图立即生效。
+static character_expression_pack find_character_expressions( const std::string &name )
+{
+    if( world_generator && world_generator->active_world ) {
+        const auto &active_mod_list = world_generator->active_world->active_mod_order;
+        for( auto iter = active_mod_list.rbegin(); iter != active_mod_list.rend(); ++iter ) {
+            const mod_id &some_mod = *iter;
+            if( !some_mod.is_valid() ) {
+                continue;
+            }
+            const MOD_INFORMATION &mod = *some_mod;
+            const auto pack = scan_expression_files( mod.path / "character_picture" / name );
+            if( !pack.empty() ) {
+                return pack;
+            }
+        }
+    }
+    return scan_expression_files( PATH_INFO::gfxdir() / "character_picture" / name );
+}
+
+std::vector<int> get_character_expression_slots( const std::string &name )
+{
+    const auto pack = find_character_expressions( name );
+    std::vector<int> result;
+    result.reserve( pack.files.size() );
+    for( const auto &entry : pack.files ) {
+        result.push_back( entry.first );
+    }
+    return result;
+}
+
+SDL_Texture *get_character_expression( const std::string &name, int slot )
+{
+    const auto pack = find_character_expressions( name );
+    if( pack.empty() ) {
+        return nullptr;
+    }
+    // slot == -1 → 默认槽：1 号存在用 1 号，否则取最小编号
+    if( slot < 0 ) {
+        slot = pack.files.count( 1 ) ? 1 : pack.files.begin()->first;
+    }
+    const auto it = pack.files.find( slot );
+    if( it == pack.files.end() ) {
+        return nullptr;
+    }
+    return load_character_picture( pack.dir / it->second );
+}
+
+expression_manifest load_expression_manifest( const std::string &name )
+{
+    expression_manifest result;
+    const cata_path manifest_path = PATH_INFO::gfxdir() / "character_picture" / name / "manifest.json";
+    read_from_file_optional_json( manifest_path, [&]( const JsonValue &jsin ) {
+        if( !jsin.test_object() ) {
+            return;
+        }
+        const JsonObject jo = jsin.get_object();
+        // 以下字段代码不依赖，但必须读掉，否则 CDDA 的 JsonObject 析构会报
+        // "Unread data. Invalid or misplaced field name" 的 debugmsg。
+        if( jo.has_string( "key" ) ) {
+            jo.get_string( "key" );
+        }
+        if( jo.has_string( "_note" ) ) {
+            jo.get_string( "_note" );
+        }
+        if( jo.has_int( "default" ) ) {
+            result.default_slot = jo.get_int( "default" );
+        }
+        if( jo.has_array( "slots" ) ) {
+            for( const JsonObject slot : jo.get_array( "slots" ) ) {
+                const int id = slot.has_int( "id" ) ? slot.get_int( "id" ) : -1;
+                if( id < 0 ) {
+                    continue;
+                }
+                if( slot.has_string( "file" ) ) {
+                    slot.get_string( "file" ); // 图片按目录扫描+编号定位，此字段仅作人可读映射
+                }
+                if( slot.has_string( "label" ) ) {
+                    result.labels[id] = slot.get_string( "label" );
+                }
+                if( slot.has_object( "when" ) ) {
+                    const JsonObject when = slot.get_object( "when" );
+                    expression_rule rule;
+                    rule.slot = id;
+                    if( when.has_string( "state" ) ) {
+                        rule.state = when.get_string( "state" );
+                    }
+                    if( when.has_string( "op" ) ) {
+                        rule.op = when.get_string( "op" );
+                    }
+                    if( when.has_string( "rule" ) ) {
+                        rule.rule = when.get_string( "rule" );
+                    }
+                    if( when.has_int( "value" ) ) {
+                        rule.value = when.get_int( "value" );
+                    }
+                    if( slot.has_string( "label" ) ) {
+                        rule.label = slot.get_string( "label" );
+                    }
+                    result.rules.push_back( rule );
+                }
+            }
+        }
+    } );
+    return result;
+}
+
+std::string get_character_expression_label( const std::string &name, int slot )
+{
+    const character_expression_pack pack = find_character_expressions( name );
+    if( pack.empty() ) {
+        return std::string();
+    }
+    if( slot < 0 ) {
+        slot = pack.files.count( 1 ) ? 1 : pack.files.begin()->first;
+    }
+    const auto it = pack.files.find( slot );
+    if( it == pack.files.end() ) {
+        return std::string();
+    }
+
+    // 优先取 manifest 里的 label；文件名解析作为无 manifest 时的兜底。
+    const expression_manifest manifest = load_expression_manifest( name );
+    const auto label_it = manifest.labels.find( slot );
+    if( label_it != manifest.labels.end() && !label_it->second.empty() ) {
+        return label_it->second;
+    }
+
+    std::string label = it->second;
+    const size_t ext = label.rfind( ".png" );
+    if( ext != std::string::npos ) {
+        label.erase( ext );
+    }
+    const std::string prefix = name + "_";
+    // 格式一：前缀编号 1_射命丸·文_半睁眼微笑 → 去开头数字 + 角色名前缀
+    const size_t first_us = label.find( '_' );
+    if( first_us != std::string::npos && first_us > 0 &&
+        label.find_first_not_of( "0123456789", 0, first_us ) == std::string::npos ) {
+        label.erase( 0, first_us + 1 );
+        if( label.compare( 0, prefix.size(), prefix ) == 0 ) {
+            label.erase( 0, prefix.size() );
+        }
+        return label;
+    }
+    // 格式二：末尾编号 射命丸·文_害羞_4 → 去末尾数字 + 角色名前缀
+    const size_t last_us = label.rfind( '_' );
+    if( last_us != std::string::npos &&
+        label.find_first_not_of( "0123456789", last_us + 1 ) == std::string::npos ) {
+        label.erase( last_us );
+    }
+    if( label.compare( 0, prefix.size(), prefix ) == 0 ) {
+        label.erase( 0, prefix.size() );
+    }
+    return label;
+}
+
+// 数据驱动的状态比较：把 NPC 的实时状态映射为一个整数，再按 op 与 value 比较。
+// state 不认识时返回 false（跳过该规则），绝不猜测。
+static int expression_state_value( const std::string &state, const npc &who, bool &valid )
+{
+    valid = true;
+    if( state == "anger" ) {
+        return who.op_of_u.anger;
+    }
+    if( state == "trust" ) {
+        return who.op_of_u.trust;
+    }
+    if( state == "fear" ) {
+        return who.op_of_u.fear;
+    }
+    if( state == "value" ) {
+        return who.op_of_u.value;
+    }
+    if( state == "hp_percentage" ) {
+        return who.hp_percentage();
+    }
+    if( state == "pain" ) {
+        return who.get_pain();
+    }
+    if( state == "morale" ) {
+        return who.get_morale_level();
+    }
+    valid = false;
+    return 0;
+}
+
+int match_expression_rule( const expression_manifest &manifest, const npc &who )
+{
+    for( const expression_rule &rule : manifest.rules ) {
+        // hostile 是 anger 的派生阈值：20 + fear - aggression，走 NPC 现成实现
+        int lhs = 0;
+        if( rule.rule == "hostile" && rule.state == "anger" ) {
+            lhs = who.op_of_u.anger;
+        } else {
+            bool valid = false;
+            lhs = expression_state_value( rule.state, who, valid );
+            if( !valid ) {
+                continue; // 未知 state：跳过，不猜测
+            }
+        }
+
+        int rhs = rule.value;
+        if( rule.rule == "hostile" && rule.state == "anger" ) {
+            rhs = who.hostile_anger_level();
+        }
+
+        bool matched = false;
+        if( rule.op == "gte" ) {
+            matched = lhs >= rhs;
+        } else if( rule.op == "gt" ) {
+            matched = lhs > rhs;
+        } else if( rule.op == "lte" ) {
+            matched = lhs <= rhs;
+        } else if( rule.op == "lt" ) {
+            matched = lhs < rhs;
+        } else if( rule.op == "eq" ) {
+            matched = lhs == rhs;
+        }
+        // 未知 op：忽略该规则，不猜
+        if( matched ) {
+            return rule.slot;
+        }
+    }
+    return -1;
+}
+
+// 按士气档位从文件名末尾的情绪词选图。
+// 情绪词形如「感觉不错」「感到不快与感到平静」，多个词用「与」分隔（UTF-8 三字节，整串 find）。
+// -9~9 是「无情绪」中间层，用「常态」与「感到平静」两个词匹配；其余档位用 morale_word 的字面词。
+// 同档多张用 rng 等概率随机；无候选返回 -1，由调用方降级。
+int match_expression_morale( const std::string &name, const npc &who )
+{
+    const character_expression_pack pack = find_character_expressions( name );
+    if( pack.empty() ) {
+        return -1;
+    }
+
+    const int morale = who.get_morale_level();
+    std::vector<std::string> wanted;
+    if( morale >= -9 && morale <= 9 ) {
+        wanted.push_back( "常态" );
+        wanted.push_back( "感到平静" );
+    } else {
+        wanted.push_back( morale_word( morale ) );
+    }
+
+    static const std::string ext = ".png";
+    static const std::string sep = "与";
+    std::vector<int> candidates;
+    for( const auto &entry : pack.files ) {
+        const std::string &file = entry.second;
+        if( file.size() <= ext.size() ||
+            file.compare( file.size() - ext.size(), ext.size(), ext ) != 0 ) {
+            continue;
+        }
+        const size_t dot = file.size() - ext.size();
+        const size_t us = file.rfind( '_', dot - 1 );
+        if( us == std::string::npos || us + 1 >= dot ) {
+            continue;
+        }
+        const std::string emo = file.substr( us + 1, dot - us - 1 );
+        size_t pos = 0;
+        while( pos <= emo.size() ) {
+            const size_t end = emo.find( sep, pos );
+            const std::string part = emo.substr( pos, end == std::string::npos
+                                                     ? std::string::npos : end - pos );
+            if( std::find( wanted.begin(), wanted.end(), part ) != wanted.end() ) {
+                candidates.push_back( entry.first );
+                break;
+            }
+            if( end == std::string::npos ) {
+                break;
+            }
+            pos = end + sep.size();
+        }
+    }
+
+    if( candidates.empty() ) {
+        return -1;
+    }
+    return candidates[rng( 0, static_cast<int>( candidates.size() ) - 1 )];
+}
+
+SDL_Texture *get_character_picture( std::string &name )
+{
+    const std::string filename = name + ".png";
+
+    // Active mods may provide character_picture/<display name>.png. Search in reverse load
+    // order so a later-loaded compatibility or portrait pack can intentionally override an
+    // earlier mod. Only mods enabled in the current world participate.
+    if( world_generator && world_generator->active_world ) {
+        const auto &active_mod_list = world_generator->active_world->active_mod_order;
+        for( auto iter = active_mod_list.rbegin(); iter != active_mod_list.rend(); ++iter ) {
+            const mod_id &some_mod = *iter;
+            if( !some_mod.is_valid() ) {
+                continue;
+            }
+            const MOD_INFORMATION &mod = *some_mod;
+            if( SDL_Texture *image = load_character_picture(
+                                        mod.path / "character_picture" / filename ) ) {
+                return image;
+            }
+        }
+    }
+
+    // Preserve the original built-in portrait location as the fallback.
+    return load_character_picture( PATH_INFO::gfxdir() / "character_picture" / filename );
+}
+
+std::string get_npc_dynamic_picture_path( int npc_id )
+{
+    if( !world_generator || !world_generator->active_world ) {
+        return "";
+    }
+
+    const std::string world_path =
+        world_generator->active_world->folder_path().get_unrelative_path().u8string();
+    const std::string image_dir = world_path + "/image/npc/";
+    return image_dir + std::to_string( npc_id ) + ".png";
+}
+
+SDL_Texture *get_npc_dynamic_picture( int npc_id )
+{
+    const std::string image_path = get_npc_dynamic_picture_path( npc_id );
+    if( image_path.empty() ) {
+        return nullptr;
+    }
+    std::ifstream check_file( image_path, std::ios::binary );
+    if( !check_file.good() ) {
+        return nullptr;
+    }
+    check_file.close();
+    SDL_Texture *texture = IMG_LoadTexture( renderer.get(), image_path.c_str() );
+    if( texture != nullptr ) {
+        SDL_SetTextureScaleMode( texture, SDL_ScaleModeLinear );
+    }
+    return texture;
+}
 
 void refresh_display()
 {

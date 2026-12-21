@@ -753,6 +753,9 @@ std::string convert_talk_topic( talk_topic_enum old_value );
 
 class npc_template;
 
+// AI 调试日志路径：首次调用时建立 ai_chat_logs 目录并生成 log_<时间戳>.txt，进程内所有轮次复用同一文件
+const std::string &ai_chat_log_path();
+
 class npc : public Character
 {
     public:
@@ -1391,6 +1394,44 @@ class npc : public Character
         npc_personality personality;
         npc_opinion op_of_u;
         npc_combat_memory_cache mem_combat;
+
+        // AI 对话相关（移植自 Breeze）
+        std::string portrait_id; // 模组立绘标识，对应 character_picture/<portrait_id>.png
+        // 多表情立绘锁定槽：-1 = 自动（按状态规则），>=0 = 玩家锁定的编号。
+        // 必须有初始化器：老存档缺该字段时 data.read 返回 false 且不写变量。
+        int portrait_slot = -1;
+        std::string ai_prompt; // 自定义AI提示词（润色）
+        std::string ai_free_chat_prompt; // 自定义自由对话提示词（优先于 ai_prompt）
+        std::string ai_prompt_for_image;
+        std::string BUILT_ai_prompt_for_image; // 构建好的真实提示词，用于判断是否需要重新生成图片
+        std::string ai_prompt_from_npc_json; // 从npc json读取的ai_prompt
+        std::string ai_prompt_from_class_json; // 从npc_class json读取的ai_prompt
+        std::string ai_prompt_for_image_from_npc_json;
+        std::string ai_prompt_for_image_from_class_json;
+        // 自由对话历史（user/assistant 对），随 NPC 存档持久化
+        std::vector<std::pair<std::string, std::string>> ai_chat_history;
+        // 长期记忆（由 ai_compress_if_needed 生成）：结构化摘要槽位（timeline + unresolved）
+        std::string ai_chat_slots;
+        // 压缩游标：已并入摘要的历史条数，注入时用于锚定起点（不早于游标）
+        std::size_t ai_chat_cursor = 0;
+        // 上次对话时的身体状态快照，用于给 AI 生成"与上次交谈相比"的变化摘要；-1 表示尚未记录
+        int ai_last_pain = -1;
+        int ai_last_hp = -1;
+        int ai_last_wounded_parts = -1;
+        // 上次对话时的世界/衣着快照，用于「现值（之前：旧值）」与衣着差异提示
+        std::string ai_last_weather;
+        std::string ai_last_temp;
+        std::string ai_last_region;
+        std::string ai_last_town;
+        std::string ai_last_worn;
+        std::string ai_last_player_worn;
+        int ai_last_player_pain = -1;
+        int ai_last_player_hp = -1;
+        int ai_last_player_wounded_parts = -1;
+        // 上次对话时的游戏回合数，用于近期见闻中标注"（历史）"
+        int ai_last_talk_turn = -1;
+        // 上次场景快照的时刻（回合数），用于「与上次交谈时相比」里给「上次：」的值标注时间
+        int ai_last_scene_turn = -1;
 
         dialogue_chatbin chatbin;
         int patience = 0; // Used when we expect the player to leave the area

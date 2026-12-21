@@ -1513,3 +1513,13 @@ void check_furniture_and_terrain()
     terrain_data.check();
     furniture_data.check();
 }
+
+const std::vector<ter_t> &get_all_terrain()
+{
+    return terrain_data.get_all();
+}
+
+const std::vector<furn_t> &get_all_furniture()
+{
+    return furniture_data.get_all();
+}

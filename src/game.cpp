@@ -158,6 +158,7 @@
 #include "monstergenerator.h"
 #include "move_mode.h"
 #include "mtype.h"
+#include "network.h"
 #include "npc.h"
 #include "npctrade.h"
 #include "omdata.h"
@@ -227,6 +228,11 @@
 #else
 #define UNUSED
 #endif
+
+// 后台任务轮询（npctalk.cpp 定义）：主循环驱动后台压缩请求并在完成后静默落盘
+void ai_poll_background_tasks();
+// 清理后台任务（npctalk.cpp 定义）：读档/新建世界时丢弃旧存档未完成的压缩
+void ai_clear_background_tasks();
 
 static const activity_id ACT_TRAIN( "ACT_TRAIN" );
 static const activity_id ACT_TRAIN_TEACHER( "ACT_TRAIN_TEACHER" );
@@ -786,6 +792,8 @@ void game::reenter_fullscreen()
  */
 void game::setup()
 {
+    // 新建世界 / 读档前先丢弃旧存档遗留的后台压缩任务，避免结果写错存档
+    ai_clear_background_tasks();
     new_game = true;
     {
         static_popup popup;
@@ -2545,6 +2553,11 @@ int game::inventory_item_menu( item_location locThisItem,
 // Returns true if input requires breaking out into a game action.
 bool game::handle_mouseview( input_context &ctxt, std::string &action )
 {
+    // 主地图等待输入时（每 125ms 超时循环一次）驱动后台网络请求：
+    // 玩家停在原地发呆看屏幕时，后台请求也能继续完成，不必等走一步才收包。
+    network::pump_background();
+    ai_poll_background_tasks();
+
     std::optional<tripoint_bub_ms> liveview_pos;
 
     do {

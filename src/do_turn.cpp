@@ -51,6 +51,7 @@
 #include "monster.h"
 #include "mtype.h"
 #include "music.h"
+#include "network.h"
 #include "npc.h"
 #include "options.h"
 #include "output.h"
@@ -451,9 +452,16 @@ void overmap_npc_move()
 } // namespace
 
 // MAIN GAME LOOP
+// 后台任务轮询（npctalk.cpp 定义）：主循环驱动后台压缩请求并在完成后静默落盘
+void ai_poll_background_tasks();
+
 // Returns true if game is over (death, saved, quit, etc)
 bool do_turn()
 {
+    // 后台请求驱动：玩家跑图/睡觉/制作等每回合都会经过这里；无活跃请求时零开销返回
+    network::pump_background();
+    ai_poll_background_tasks();
+
     if( g->is_game_over() ) {
         return turn_handler::cleanup_at_end();
     }

@@ -232,6 +232,9 @@ void npc_class::load( const JsonObject &jo, std::string_view )
     mandatory( jo, was_loaded, "name", name );
     mandatory( jo, was_loaded, "job_description", job_description );
 
+    optional( jo, was_loaded, "ai_prompt", ai_prompt, std::string() );
+    optional( jo, was_loaded, "ai_prompt_for_image", ai_prompt_for_image, std::string() );
+
     optional( jo, was_loaded, "common", common, true );
     if( common ) {
         optional( jo, was_loaded, "common_spawn_weight", common_spawn_weight, 1.0 );

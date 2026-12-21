@@ -197,7 +197,16 @@ struct sound_event {
     std::string id;
     std::string variant;
     std::string season;
+    // 近期社交标注（NPC 名 + 对话后/交易后）；空串表示无标注。放末尾以兼容聚合初始化。
+    std::string social_prefix;
 };
+
+// 当前是否为中文消息：中文翻译的「听见」模板含该词。非中文沿用原模板，不显示中文前缀。
+static bool sound_msg_is_chinese()
+{
+    const std::string zh = _( "From the %1$s you hear %2$s" );
+    return zh.find( "听见" ) != std::string::npos;
+}
 
 struct centroid {
     // Values have to be floats to prevent rounding errors.
@@ -333,6 +342,25 @@ void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
     sounds_since_last_turn.emplace_back( p,
                                          sound_event{ vol, category, description, ambient,
                                                  false, id, variant, seas_str } );
+}
+
+void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
+                    const std::string &description, const std::string &social_prefix,
+                    bool ambient, const std::string &id, const std::string &variant )
+{
+    if( vol < 0 ) {
+        debugmsg( "negative sound volume %d", vol );
+        return;
+    }
+    if( description.empty() ) {
+        debugmsg( "Sound at %d:%d has no description!", p.x(), p.y() );
+    }
+    const season_type seas = season_of_year( calendar::turn );
+    const std::string seas_str = season_str( seas );
+    recent_sounds.emplace_back( p, monster_sound_event{ vol, is_provocative( category ) } );
+    sounds_since_last_turn.emplace_back( p,
+                                         sound_event{ vol, category, description, ambient,
+                                                 false, id, variant, seas_str, social_prefix } );
 }
 
 void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
@@ -678,13 +706,32 @@ void sounds::process_sound_markers( Character *you )
                 severity = m_warning;
             }
             // if we can see it, don't print a direction
+            // 近期社交标注：中文用字面量拼接插入「你与{X}对话后/交易后」前缀，英文沿用原模板。
+            const bool social_zh = !sound.social_prefix.empty() && sound_msg_is_chinese();
             if( pos == you->pos_bub( here ) ) {
-                add_msg( severity, _( "From your position you hear %1$s" ), description );
+                if( social_zh ) {
+                    add_msg( severity,
+                             std::string( "你与" ) + sound.social_prefix + "听见自己这发出 %1$s",
+                             description );
+                } else {
+                    add_msg( severity, _( "From your position you hear %1$s" ), description );
+                }
             } else if( you->sees( here, pos ) ) {
-                add_msg( severity, _( "You hear %1$s" ), description );
+                if( social_zh ) {
+                    add_msg( severity, std::string( "你与" ) + sound.social_prefix + "听见 %1$s",
+                             description );
+                } else {
+                    add_msg( severity, _( "You hear %1$s" ), description );
+                }
             } else {
                 std::string direction = direction_name( direction_from( you->pos_bub(), pos ) );
-                add_msg( severity, _( "From the %1$s you hear %2$s" ), direction, description );
+                if( social_zh ) {
+                    add_msg( severity,
+                             std::string( "你与" ) + sound.social_prefix + "听见%1$s传来 %2$s",
+                             direction, description );
+                } else {
+                    add_msg( severity, _( "From the %1$s you hear %2$s" ), direction, description );
+                }
             }
         }
 

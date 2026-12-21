@@ -120,6 +120,9 @@ void clear_overrides( npc &p );
 void pick_style( npc &p );
 void do_craft( npc & );
 void do_disassembly( npc &p );
+void edit_ai_prompt( npc &p );
+void edit_ai_prompt_for_image( npc &p );
+void edit_free_chat_prompt( npc &p );
 } // namespace talk_function
 
 time_duration calc_skill_training_time_char( const Character &teacher, const Character &student,

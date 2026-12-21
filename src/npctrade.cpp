@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "ai_context.h"
 #include "avatar.h"
 #include "character.h"
 #include "character_attire.h"
@@ -23,12 +24,14 @@
 #include "item_contents.h"
 #include "item_location.h"
 #include "item_pocket.h"
+#include "messages.h"
 #include "npc.h"
 #include "npc_opinion.h"
 #include "npctrade_utils.h"
 #include "pocket_type.h"
 #include "ret_val.h"
 #include "skill.h"
+#include "string_formatter.h"
 #include "trade_ui.h"
 #include "type_id.h"
 #include "units.h"
@@ -296,6 +299,25 @@ bool npc_trading::trade( npc &np, int cost, const std::string &deal )
 
     if( trade_result.traded ) {
         tradeui.reset();
+
+        ai_note_social( np, ai_social_kind::trade, trade_result.value_you, trade_result.value_trader );
+
+        // C 菜单交易后 NPC 不会 say()，金额无处显示；成交当场输出并标记，say() 只留前缀不重复
+        {
+            const int paid = trade_result.value_you, got = trade_result.value_trader;
+            std::string amt;
+            if( paid > 0 && got > 0 ) {
+                amt = string_format( "以价值$%.2f的物品换得价值$%.2f的物品", paid / 100.0, got / 100.0 );
+            } else if( paid > 0 ) {
+                amt = string_format( "付出了价值$%.2f的物品", paid / 100.0 );
+            } else if( got > 0 ) {
+                amt = string_format( "换得价值$%.2f的物品", got / 100.0 );
+            }
+            if( !amt.empty() ) {
+                add_msg( "你与%s交易后：%s", np.get_name(), amt );
+                ai_mark_social_value_shown( np );
+            }
+        }
 
         std::list<item_location *> from_map;
 

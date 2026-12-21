@@ -56,6 +56,12 @@ enum class sound_t : int {
 void sound( const tripoint_bub_ms &p, int vol, sound_t category, const std::string &description,
             bool ambient = false, const std::string &id = "",
             const std::string &variant = "default" );
+// 带「社交前缀」的声音：social_prefix 由 npc::say() 在近期互动时给出（如「对讲机对话后」），
+// process_sound_markers 会在中文「听见」消息里插入「你与{前缀}」；空串则完全走原逻辑。
+void sound( const tripoint_bub_ms &p, int vol, sound_t category, const std::string &description,
+            const std::string &social_prefix,
+            bool ambient = false, const std::string &id = "",
+            const std::string &variant = "default" );
 void sound( const tripoint_bub_ms &p, int vol, sound_t category, const translation &description,
             bool ambient = false, const std::string &id = "",
             const std::string &variant = "default" );

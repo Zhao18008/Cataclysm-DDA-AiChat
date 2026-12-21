@@ -800,4 +800,9 @@ extern ter_id t_null;
 // consistency checking of terlist & furnlist.
 void check_furniture_and_terrain();
 
+// 只读遍历全部地形 / 家具：供 AI 上下文等需要「按名检索全部条目」的模块使用。
+// 注册表本身在 mapdata.cpp 的匿名 namespace 里，外部只能通过这两个函数访问。
+const std::vector<ter_t> &get_all_terrain();
+const std::vector<furn_t> &get_all_furniture();
+
 #endif // CATA_SRC_MAPDATA_H

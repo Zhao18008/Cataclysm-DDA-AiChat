@@ -2411,7 +2411,8 @@ static void character_edit_menu()
         D_DESC, D_SKILLS, D_THEORY, D_PROF, D_STATS, D_SPELLS, D_ITEMS, D_DELETE_ITEMS, D_DROP_ITEMS, D_ITEM_WORN, D_RADS,
         D_HP, D_STAMINA, D_MORALE, D_PAIN, D_NEEDS, D_NORMALIZE_BODY, D_HEALTHY, D_STATUS, D_MISSION_ADD, D_MISSION_EDIT,
         D_TELE, D_MUTATE, D_BIONICS, D_CLASS, D_ATTITUDE, D_OPINION, D_PERSONALITY, D_ADD_EFFECT, D_ASTHMA, D_PRINT_VARS,
-        D_WRITE_EOCS, D_KILL_XP, D_CHECK_TEMP, D_EDIT_VARS, D_FACTION, D_ALPHA_EOC, D_BETA_EOC
+        D_WRITE_EOCS, D_KILL_XP, D_CHECK_TEMP, D_EDIT_VARS, D_FACTION, D_ALPHA_EOC, D_BETA_EOC,
+        D_EDIT_AI_PROMPT, D_EDIT_AI_PROMPT_FOR_IMAGE
     };
     nmenu.addentry( D_DESC, true, 'D', "%s",
                     _( "Edit description - name, age, height or blood type" ) );
@@ -2461,6 +2462,8 @@ static void character_edit_menu()
                         _( "Run EOC with character as alpha talker (avatar as beta)" ) );
         nmenu.addentry( D_BETA_EOC, true, 't', "%s",
                         _( "Run EOC with character as beta talker (avatar as alpha)" ) );
+        nmenu.addentry( D_EDIT_AI_PROMPT, true, 'Q', "%s", "编辑AI提示词【文本】" );
+        nmenu.addentry( D_EDIT_AI_PROMPT_FOR_IMAGE, true, 'G', "%s", "编辑AI提示词【生图】" );
     }
     nmenu.query();
     switch( nmenu.ret ) {
@@ -2753,6 +2756,14 @@ static void character_edit_menu()
         case D_WRITE_EOCS: {
             effect_on_conditions::write_eocs_to_file( you );
             popup( _( "effect_on_condition list written to eocs.output" ) );
+            break;
+        }
+        case D_EDIT_AI_PROMPT: {
+            talk_function::edit_ai_prompt( *you.as_npc() );
+            break;
+        }
+        case D_EDIT_AI_PROMPT_FOR_IMAGE: {
+            talk_function::edit_ai_prompt_for_image( *you.as_npc() );
             break;
         }
         case D_EDIT_VARS: {
