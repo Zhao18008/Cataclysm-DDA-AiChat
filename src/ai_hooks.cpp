@@ -247,9 +247,54 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
     }
     const int now_turn = to_turn<int>( calendar::turn );
     const int turns_per_hour = std::max( 1, to_turns<int>( 1_hours ) );
+    const std::filesystem::path path = ai_emotion_path( who );
+    const auto steady_ms = []() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch() ).count();
+    };
 
-    while( true ) {
-        const std::filesystem::path path = ai_emotion_path( who );
+    auto build_header_text = [&]( const ai_emotion_state &st ) {
+        std::string txt = string_format(
+            "原生：信任 %d  价值 %d  恐惧 %d  愤怒 %d（好感 %d「%s」）\n"
+            "敌对阈值 %d（当前愤怒距阈值还差 %d 点）；安全缓冲线 %d",
+            who.op_of_u.trust, who.op_of_u.value, who.op_of_u.fear, who.op_of_u.anger,
+            ai_calc_affection( who.op_of_u ), ai_affection_label( ai_calc_affection( who.op_of_u ) ),
+            std::max( 3, who.hostile_anger_level() ),
+            std::max( 3, who.hostile_anger_level() ) - who.op_of_u.anger,
+            std::max( 0, std::max( 3, who.hostile_anger_level() ) - 3 ) );
+        const std::string last_err = ai_emotion_last_error( who.getID() );
+        const ai_emotion_ui_status panel_us = ai_emotion_get_ui_status( who.getID() );
+        if( panel_us.state == ai_emotion_ui_status::failed || !last_err.empty() ) {
+            txt += "\n<color_light_red>最近评估失败：" +
+                   ( last_err.empty() ? panel_us.last_error : last_err ) + "</color>";
+        }
+        if( ai_emotion_is_from_future( st, now_turn ) ) {
+            txt += _( "\n<color_light_red>注意：该记录含有晚于当前回合的时间戳（疑似读档回档），已暂时隐藏未来情绪。</color>" );
+        }
+        return txt;
+    };
+    auto fill_top_entries = [&]( uilist &m, const ai_emotion_state &st ) {
+        if( m.entries.size() < 4 ) {
+            return;
+        }
+        const bool from_future = ai_emotion_is_from_future( st, now_turn );
+        const ai_emotion_state dec = ai_emotion_preview_state( st, now_turn, turns_per_hour );
+        m.entries[0].txt = string_format( "当前情绪：%s（强度 %d，游戏内衰减后 %d）  来由：%s",
+                                          ai_emotion_mood_cn( dec.mood ),
+                                          from_future ? 0 : st.mood_intensity, dec.mood_intensity,
+                                          dec.mood_reason.empty() ? "无" : dec.mood_reason );
+        m.entries[1].txt = string_format( "累积槽（±100 结算 ±1）：信任 %+.1f  价值 %+.1f  戒备 %+.1f  怒意 %+.1f",
+                                          dec.trust_acc, dec.value_acc, dec.fear_acc, dec.anger_acc );
+        m.entries[2].txt = string_format( "今日已写原生量：信任 %+d/±4  价值 %+d/±4  戒备 %+d/±3  怒意 %+d（-2~+3）",
+                                          st.daily_delta_trust, st.daily_delta_value,
+                                          st.daily_delta_fear, st.daily_delta_anger );
+        m.entries[3].txt = string_format( "连续冒犯计数：%d（最近冒犯回合 %d，每 2 小时无冒犯 -1）  后台任务：%d 条",
+                                          st.offense_streak, st.last_offense_turn,
+                                          ai_emotion_pending_count( who.getID() ) );
+    };
+
+    bool closed = false;
+    while( !closed ) {
         const ai_emotion_load_result lr = ai_emotion_load_via_path( path );
         if( lr.status == ai_emotion_load_status::io_error ) {
             const std::string tip = "情绪状态文件读取失败：" + lr.error;
@@ -259,38 +304,16 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
         }
         const ai_emotion_state st = lr.status == ai_emotion_load_status::ok ?
                                     lr.state : ai_emotion_state{};
-        const bool from_future = ai_emotion_is_from_future( st, now_turn );
-        const ai_emotion_state dec = ai_emotion_preview_state( st, now_turn, turns_per_hour );
 
+        // 菜单对象只在外层构造一次：内层 query(false) 复用同一 menu，方向键/翻页更新的
+        // selected/fselected 与滚动位置不会因 UILIST_WAIT_INPUT 而重建清零。
         uilist menu;
         menu.title = string_format( "%s — 情绪与关系详情（E 面板）", who.get_name() );
-        const int aff = ai_calc_affection( who.op_of_u );
-        const int hostile_lvl = std::max( 3, who.hostile_anger_level() );
-        menu.text = string_format(
-            "原生：信任 %d  价值 %d  恐惧 %d  愤怒 %d（好感 %d「%s」）\n"
-            "敌对阈值 %d（当前愤怒距阈值还差 %d 点）；安全缓冲线 %d",
-            who.op_of_u.trust, who.op_of_u.value, who.op_of_u.fear, who.op_of_u.anger,
-            aff, ai_affection_label( aff ), hostile_lvl, hostile_lvl - who.op_of_u.anger,
-            std::max( 0, hostile_lvl - 3 ) );
-        if( from_future ) {
-            menu.text += _( "\n<color_light_red>注意：该记录含有晚于当前回合的时间戳（疑似读档回档），已暂时隐藏未来情绪。</color>" );
+        menu.text = build_header_text( st );
+        for( int id = 0; id < 4; ++id ) {
+            menu.addentry( id, true, -2, "" );
         }
-
-        auto entry_text = [&]( int id, const std::string &s ) {
-            menu.addentry( id, true, -2, s );
-        };
-        entry_text( 0, string_format( "当前情绪：%s（强度 %d，游戏内衰减后 %d）  来由：%s",
-                                      ai_emotion_mood_cn( dec.mood ),
-                                      from_future ? 0 : st.mood_intensity, dec.mood_intensity,
-                                      dec.mood_reason.empty() ? "无" : dec.mood_reason ) );
-        entry_text( 1, string_format( "累积槽（±100 结算 ±1）：信任 %+.1f  价值 %+.1f  戒备 %+.1f  怒意 %+.1f",
-                                      dec.trust_acc, dec.value_acc, dec.fear_acc, dec.anger_acc ) );
-        entry_text( 2, string_format( "今日已写原生量：信任 %+d/±4  价值 %+d/±4  戒备 %+d/±3  怒意 %+d（-2~+3）",
-                                      st.daily_delta_trust, st.daily_delta_value,
-                                      st.daily_delta_fear, st.daily_delta_anger ) );
-        entry_text( 3, string_format( "连续冒犯计数：%d（最近冒犯回合 %d，每 2 小时无冒犯 -1）  后台任务：%d 条",
-                                      st.offense_streak, st.last_offense_turn,
-                                      ai_emotion_pending_count( who.getID() ) ) );
+        fill_top_entries( menu, st );
 
         const size_t ev_count = st.recent_events.size();
         const size_t start_ev = ev_count > 10 ? ev_count - 10 : 0;
@@ -307,9 +330,59 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
         menu.addentry( 201, true, 'r', _( "清空情绪与累积槽（不动原生好感，先取消后台旧任务防止回写）" ) );
         menu.addentry( 202, true, 'l', _( "重新读取情绪文件（应用外部手改）" ) );
 
-        menu.query();
-        if( menu.ret == UILIST_CANCEL ) {
-            break;
+        int sig_pending_total = ai_emotion_pending_total();
+        int sig_npc_pending = ai_emotion_pending_count( who.getID() );
+        std::string sig_last_error = ai_emotion_last_error( who.getID() );
+        ai_emotion_ui_status::state_t sig_ui_state = ai_emotion_get_ui_status( who.getID() ).state;
+        int64_t last_reload_ms = steady_ms();
+
+        // 内层循环不离开、不重建 menu：仅 50ms 超时回返时原地泵网络并原地刷新文本。
+        for( ;; ) {
+            menu.query( false );
+            if( menu.ret == UILIST_CANCEL ) {
+                closed = true;
+                break;
+            }
+            if( menu.ret != UILIST_WAIT_INPUT ) {
+                // 200 / 201 / 202：跳出内层，走下方手动操作并让外层完整重建一次菜单
+                break;
+            }
+            if( ai_emotion_pending_total() > 0 ) {
+                bool em_close = false;
+                ai_hooks::ai_emotion_pump_and_dispatch( &d_win, who.getID(), &em_close );
+                (void)em_close; // 详情面板本身允许在敌对状态查看，不在面板内强制关闭外层对话
+            }
+            const int cur_pending_total = ai_emotion_pending_total();
+            const int cur_npc_pending = ai_emotion_pending_count( who.getID() );
+            const std::string cur_last_error = ai_emotion_last_error( who.getID() );
+            const ai_emotion_ui_status::state_t cur_ui_state =
+                ai_emotion_get_ui_status( who.getID() ).state;
+            const int64_t now_ms = steady_ms();
+            // 无后台任务且状态未变时零文件 IO；仅在后台状态变化或仍有任务时每 1s 节流重读。
+            if( cur_pending_total != sig_pending_total ||
+                cur_npc_pending != sig_npc_pending ||
+                cur_last_error != sig_last_error ||
+                cur_ui_state != sig_ui_state ||
+                ( cur_pending_total > 0 && now_ms - last_reload_ms >= 1000 ) ) {
+                const ai_emotion_load_result fresh = ai_emotion_load_via_path( path );
+                if( fresh.status != ai_emotion_load_status::io_error ) {
+                    const std::string new_text = build_header_text( fresh.state );
+                    // uilist 窗口高度只在首次 setup 计算一次：仅当 header 行数不变时原地替换文本，
+                    // 行数变化（如首次出现「最近评估失败」行）则 break 内层走外层完整重建菜单以重算高度。
+                    if( std::count( new_text.begin(), new_text.end(), '\n' ) ==
+                        std::count( menu.text.begin(), menu.text.end(), '\n' ) ) {
+                        menu.text = new_text;
+                        fill_top_entries( menu, fresh.state );
+                    } else {
+                        break;
+                    }
+                }
+                last_reload_ms = now_ms;
+                sig_pending_total = cur_pending_total;
+                sig_npc_pending = cur_npc_pending;
+                sig_last_error = cur_last_error;
+                sig_ui_state = cur_ui_state;
+            }
         }
         if( menu.ret == 202 ) {
             continue;
@@ -600,6 +673,20 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                 return true;
             }
 
+    return false;
+}
+
+bool pump_emotion_in_topic_menu( dialogue_window &d_win, npc *npc_actor )
+{
+    bool close_dlg = false;
+    const character_id em_id = npc_actor != nullptr ? npc_actor->getID() : character_id();
+    ai_hooks::ai_emotion_pump_and_dispatch( &d_win, em_id, &close_dlg );
+    if( close_dlg && npc_actor != nullptr ) {
+        const npc_attitude att = npc_actor->get_attitude();
+        if( npc_actor->is_enemy() || att == NPCATT_MUG || att == NPCATT_WAIT_FOR_LEAVE ) {
+            return true;
+        }
+    }
     return false;
 }
 

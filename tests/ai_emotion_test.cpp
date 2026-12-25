@@ -1071,6 +1071,49 @@ TEST_CASE( "ai_emotion_strict_invariants_and_remainder_release", "[ai_emotion]" 
         CHECK( ai_emotion_format_mood_prefix( st ) == "心情:平静 [怒意积压]" );
     }
 
+    SECTION( "url_normalize_http_error_detail_and_last_error_helpers" ) {
+        // URL 归一：根地址 / /v1 / 完整 chat/completions 地址统一成服务根地址
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788" ) == "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788/" ) == "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788/v1" ) == "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788/v1/" ) == "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788/v1/chat/completions" ) ==
+               "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788/chat/completions" ) ==
+               "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "http://127.0.0.1:8788/v1/chat/completions/" ) ==
+               "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "https://api.example.com/openai/v1" ) ==
+               "https://api.example.com/openai" );
+        // 尾部空白清洗，非末尾的路径段不被误删
+        CHECK( ai_emotion_normalize_base_url( " http://127.0.0.1:8788/v1/ \r\n" ) ==
+               "http://127.0.0.1:8788" );
+        CHECK( ai_emotion_normalize_base_url( "" ).empty() );
+
+        // HTTP 错误详情提取：wb-proxy OpenAI 格式 error.message、字符串 error、纯文本与非 JSON 兜底
+        CHECK( ai_emotion_extract_http_error_detail(
+                   R"({"error":{"message":"model not found","type":"invalid_request_error"}})" ) ==
+               "model not found" );
+        CHECK( ai_emotion_extract_http_error_detail( R"({"error":"bad route"})" ) == "bad route" );
+        CHECK( ai_emotion_extract_http_error_detail( R"({"message":"Not Found"})" ) == "Not Found" );
+        CHECK( ai_emotion_extract_http_error_detail( "<html>404 Not Found</html>" ) ==
+               "<html>404 Not Found</html>" );
+        CHECK( ai_emotion_extract_http_error_detail( "" ).empty() );
+        // 换行替换为空格且截断不超过 80 字符（长串）
+        const std::string long_body( 200, 'a' );
+        const std::string clipped = ai_emotion_extract_http_error_detail( long_body );
+        // em_clip 保留 max_chars-1 个原字符并追加 UTF-8 省略号（3 字节），总字节数 <= 79+3=82
+        CHECK( clipped.size() <= 82 );
+        CHECK( clipped.size() > 70 );
+        CHECK( ai_emotion_extract_http_error_detail(
+                   "line1\nline2" ).find( '\n' ) == std::string::npos );
+
+        // last_error 纯数据 getter：未知 NPC 返回空字符串，清空任务不崩溃
+        CHECK( ai_emotion_last_error( character_id( 999888777 ) ).empty() );
+        ai_emotion_clear_tasks_for_npc( character_id( 999888777 ) );
+        CHECK( ai_emotion_last_error( character_id( 999888777 ) ).empty() );
+    }
+
     // 清理单 NPC 任务后 pending 归零
     ai_emotion_clear_tasks_for_npc( character_id( 424242 ) );
     CHECK( ai_emotion_pending_count( character_id( 424242 ) ) == 0 );

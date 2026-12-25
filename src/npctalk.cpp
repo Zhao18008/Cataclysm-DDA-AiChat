@@ -3070,6 +3070,18 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
 
     size_t response_ind = response_hotkeys.size();
     bool okay;
+    // 普通话题菜单原本是无超时阻塞输入循环：玩家停在菜单超过 60s 时后台情绪裁判的 curl_multi
+    // 完全不被泵送，本已到达的 HTTP 错误（如 404）会被本地超时看门狗误吞成 60s 超时。
+    // 这里用局部 RAII 给 ctxt 设 100ms 超时并在析构恢复 -1，覆盖本函数所有 return 分支。
+    struct topic_menu_timeout_guard {
+        input_context &c;
+        explicit topic_menu_timeout_guard( input_context &ctx ) : c( ctx ) {
+            c.set_timeout( 100 );
+        }
+        ~topic_menu_timeout_guard() {
+            c.reset_timeout();
+        }
+    } menu_timeout_guard( ctxt );
     do {
         std::string action;
         do {
@@ -3080,6 +3092,17 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
             ui_manager::redraw();
             input_event evt;
             action = ctxt.handle_input();
+            if( action == "TIMEOUT" ) {
+                // 每 100ms 超时泵送后台情绪裁判网络与结算（含 draining 未发队列的推进）；
+                // 若期间 NPC 翻脸/逃跑已不可交谈则直接结束整场对话。
+                if( ai_hooks::pump_emotion_in_topic_menu( d_win, actor( true )->get_npc() ) ) {
+                    return talk_topic( "TALK_DONE" );
+                }
+                // TIMEOUT 直接 continue 回循环顶部：不落入 special_talk("TIMEOUT") 或选项匹配，
+                // 不重生成回复；也不调用 update_dialogue_affection 读盘（侧栏缓存在派发 notice 时已刷新）。
+                ui_manager::redraw_invalidated();
+                continue;
+            }
             evt = ctxt.get_raw_input();
             if( action == "AI_FREE_CHAT" || action == "AI_COMPRESS_MEMORY" ||
                 action == "AI_JOURNAL_SUMMARY" || action == "CYCLE_NPC_DISPLAY" ||

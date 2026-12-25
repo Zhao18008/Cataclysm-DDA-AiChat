@@ -1434,6 +1434,7 @@ void em_drain_next( ai_emotion_channel &ch, std::vector<ai_emotion_poll_notice> 
         std::string err;
         if( em_dispatch_job( ch, next, cfg, err ) ) {
             ch.ui.state = ai_emotion_ui_status::pending;
+            ch.ui.last_error.clear();
             break;
         }
         ch.ui.state = ai_emotion_ui_status::failed;
@@ -1462,9 +1463,9 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
 
     auto fail = [&]( const std::string &reason ) {
         ch.ui.state = ai_emotion_ui_status::failed;
-        ch.ui.last_error = reason;
+        ch.ui.last_error = em_clip( reason, 160 );
         notice.failed = true;
-        notice.text = job.npc_name + "：" + reason;
+        notice.text = job.npc_name + "：" + reason + "（未改动原生好感）";
         em_log_line( "[情绪评估] [" + model_name + "] " + job.npc_name + " 失败：" + reason +
                      "，未改原生好感" );
         if( out_notices ) {
@@ -1522,8 +1523,15 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
     }
 
     if( nres.http_code < 200 || nres.http_code >= 300 ) {
-        fail( string_format( "HTTP %d（%s）", nres.http_code,
-                             nres.error_message.empty() ? "请求未成功" : nres.error_message ) );
+        std::string detail = nres.error_message;
+        const std::string body_detail = ai_emotion_extract_http_error_detail( nres.response_body );
+        if( !body_detail.empty() ) {
+            detail = detail.empty() ? body_detail : ( detail + "：" + body_detail );
+        }
+        if( detail.empty() ) {
+            detail = "请求未成功（检查情绪评估API地址与模型名称）";
+        }
+        fail( string_format( "HTTP %d（%s）", nres.http_code, em_clip( detail, 140 ).c_str() ) );
         return;
     }
 
@@ -1681,11 +1689,113 @@ std::vector<ai_emotion_job> ai_emotion_cap_queue( std::deque<ai_emotion_job> &qu
     return dropped;
 }
 
+std::string ai_emotion_normalize_base_url( std::string url )
+{
+    auto is_space = []( char c ) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t begin = 0;
+    while( begin < url.size() && is_space( url[begin] ) ) {
+        ++begin;
+    }
+    url.erase( 0, begin );
+    auto trim_end = [&]() {
+        while( !url.empty() && ( is_space( url.back() ) || url.back() == '/' ) ) {
+            url.pop_back();
+        }
+    };
+    trim_end();
+    auto ends_ci = [&]( const char *suffix ) {
+        const size_t n = std::char_traits<char>::length( suffix );
+        if( url.size() < n ) {
+            return false;
+        }
+        for( size_t i = 0; i < n; ++i ) {
+            char a = url[ url.size() - n + i ];
+            char b = suffix[i];
+            if( a >= 'A' && a <= 'Z' ) {
+                a = static_cast<char>( a - 'A' + 'a' );
+            }
+            if( a != b ) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // 循环去除末尾 /chat/completions 与 /v1，兼容玩家粘贴完整接口地址或 /v1 根地址；
+    // 注意只去掉紧贴在末尾的路径段，不动主机名或端口中的 'v1' 字符
+    while( true ) {
+        if( ends_ci( "/chat/completions" ) ) {
+            url.erase( url.size() - std::char_traits<char>::length( "/chat/completions" ) );
+            trim_end();
+            continue;
+        }
+        if( ends_ci( "/v1" ) ) {
+            url.erase( url.size() - 3 );
+            trim_end();
+            continue;
+        }
+        break;
+    }
+    return url;
+}
+
+std::string ai_emotion_extract_http_error_detail( const std::string &response_body )
+{
+    std::string s = response_body;
+    while( !s.empty() && ( s.front() == ' ' || s.front() == '\t' ||
+                           s.front() == '\r' || s.front() == '\n' ) ) {
+        s.erase( s.begin() );
+    }
+    if( s.empty() ) {
+        return "";
+    }
+    auto clean = []( std::string t ) {
+        for( char &c : t ) {
+            if( c == '\n' || c == '\r' || c == '\t' ) {
+                c = ' ';
+            }
+        }
+        return em_clip( t, 80 );
+    };
+    try {
+        std::optional<JsonValue> jv = json_loader::from_string_opt( response_body );
+        if( jv && jv->test_object() ) {
+            JsonObject jo = jv->get_object();
+            jo.allow_omitted_members();
+            if( jo.has_object( "error" ) ) {
+                JsonObject eo = jo.get_object( "error" );
+                eo.allow_omitted_members();
+                if( eo.has_string( "message" ) ) {
+                    const std::string msg = eo.get_string( "message" );
+                    if( !msg.empty() ) {
+                        return clean( msg );
+                    }
+                }
+            } else if( jo.has_string( "error" ) ) {
+                const std::string msg = jo.get_string( "error" );
+                if( !msg.empty() ) {
+                    return clean( msg );
+                }
+            }
+            if( jo.has_string( "message" ) ) {
+                const std::string msg = jo.get_string( "message" );
+                if( !msg.empty() ) {
+                    return clean( msg );
+                }
+            }
+        }
+    } catch( ... ) {
+        // 非 JSON 或非对象结构走下方纯文本截断兜底
+    }
+    return clean( s );
+}
+
 bool ai_emotion_config( network::RequestConfig &cfg, std::string &missing )
 {
     missing.clear();
     cfg = network::RequestConfig{};
-    cfg.base_url = ai_cfg::get_string( ai_cfg::OPT_EMOTION_API_URL );
+    cfg.base_url = ai_emotion_normalize_base_url( ai_cfg::get_string( ai_cfg::OPT_EMOTION_API_URL ) );
     cfg.api_key = ai_cfg::get_string( ai_cfg::OPT_EMOTION_API_KEY );
     cfg.model = ai_cfg::get_string( ai_cfg::OPT_EMOTION_MODEL );
     cfg.temperature = ai_cfg::get_float( ai_cfg::OPT_EMOTION_TEMPERATURE );
@@ -2041,9 +2151,10 @@ void ai_emotion_poll( std::vector<ai_emotion_poll_notice> *out_notices )
             notice.npc_id = finished_job.npc_id;
             notice.npc_name = finished_job.npc_name;
             notice.failed = true;
-            notice.text = finished_job.npc_name + "的情绪评估请求失败（未改动）";
             ch.ui.state = ai_emotion_ui_status::failed;
-            ch.ui.last_error = nres.error_message.empty() ? "网络请求失败" : nres.error_message;
+            ch.ui.last_error = nres.error_message.empty() ? "网络错误" : nres.error_message;
+            notice.text = finished_job.npc_name + " 情绪评估请求失败：" + ch.ui.last_error +
+                          "（未改动原生好感）";
             em_log_line( "[情绪评估] [" + model_name + "] " + finished_job.npc_name +
                          " 网络失败：" + ch.ui.last_error );
             if( out_notices ) {
@@ -2096,6 +2207,15 @@ ai_emotion_ui_status ai_emotion_get_ui_status( const character_id &id )
         }
     }
     return out;
+}
+
+std::string ai_emotion_last_error( const character_id &id )
+{
+    const auto it = g_emotion_channels.find( id.get_value() );
+    if( it == g_emotion_channels.end() ) {
+        return "";
+    }
+    return it->second.ui.last_error;
 }
 
 void ai_emotion_clear_tasks()
@@ -2173,12 +2293,16 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
         const bool in_window = d_win != nullptr &&
                                ( n.npc_id == active_npc_id || active_npc_id.get_value() == 0 );
         if( n.failed ) {
-            // 失败/被拒提示简短写一条，避免刷屏（同窗口或全局消息栏）
+            // 失败提示带具体原因与排障日志指引，窗口内仅 1 行（红字）不连刷
+            std::string body = n.text.empty() ? "未知原因" : n.text;
+            if( !n.npc_name.empty() && body.find( n.npc_name ) != 0 ) {
+                body = n.npc_name + "：" + body;
+            }
             if( in_window ) {
-                d_win->add_to_history( string_format( "【情绪评估未生效】%s", n.text.c_str() ),
-                                       _( "系统" ), c_light_gray );
+                d_win->add_to_history( string_format( "【情绪评估未生效】%s（详见 ai_chat_logs 最新日志）",
+                                                      body.c_str() ), _( "系统" ), c_light_red );
             } else {
-                add_msg( m_info, "%s", n.text );
+                add_msg( m_bad, "%s", body );
             }
         } else if( n.rollback_blocked ) {
             if( in_window ) {

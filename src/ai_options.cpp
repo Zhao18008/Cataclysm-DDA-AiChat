@@ -150,7 +150,7 @@ void options_manager::add_options_ai()
          false );
 
     add( "情绪评估API地址", "ai", to_translation( "情绪评估API地址" ),
-         to_translation( "情绪评估专用的API地址，需兼容OpenAI协议格式。"
+         to_translation( "情绪评估专用的API地址，需兼容OpenAI协议格式。支持填写服务根地址、以 /v1 结尾的地址或完整的 /chat/completions 地址，程序会自动补齐路径。"
                          "留空且开启「情绪评估未配置时回退通用模型」时沿用通用API地址。" ),
          "", 100 );
 

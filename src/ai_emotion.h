@@ -275,6 +275,11 @@ void ai_emotion_poll( std::vector<ai_emotion_poll_notice> *out_notices = nullptr
 int ai_emotion_pending_count( const character_id &id );
 int ai_emotion_pending_total();
 ai_emotion_ui_status ai_emotion_get_ui_status( const character_id &id );
+std::string ai_emotion_last_error( const character_id &id );
+// 把情绪评估 base_url 归一为服务根地址（去尾空白与尾 '/'、循环去末尾 /chat/completions 和 /v1）
+std::string ai_emotion_normalize_base_url( std::string url );
+// 从非 2xx 响应体提取 error.message 等简短原因（失败兜底截断去换行前 80 字符），供 UI 展示
+std::string ai_emotion_extract_http_error_detail( const std::string &response_body );
 
 // 取消并释放全部在飞情绪请求、清空未发队列（用于读档/回主菜单切档清理，或测试重置）
 void ai_emotion_clear_tasks();

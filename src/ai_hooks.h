@@ -46,6 +46,10 @@ void register_dialogue_actions( input_context &ctxt );
 // 处理一个 AI 对话动作；返回 true 表示已消费该 action（调用方 continue）。
 bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_window &d_win );
 
+// 普通话题菜单 100ms TIMEOUT 轮询泵送：推进情绪裁判网络与结算；返回 true 表示 NPC 已不可交谈、
+// 调用方（dialogue::opt）应返回 TALK_DONE 结束整场对话。非不可交谈情况返回 false 继续菜单输入。
+bool pump_emotion_in_topic_menu( dialogue_window &d_win, npc *npc_actor );
+
 // 对话窗好感度显示（dialogue::opt 开头调用）。
 void update_dialogue_affection( npc &who, dialogue_window &d_win );
 
