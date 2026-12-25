@@ -21,6 +21,7 @@
 
 #include "ai_cfg.h"
 #include "ai_context.h"
+#include "ai_emotion.h"
 #include "ai_hooks.h"
 #include "ai_portrait.h"
 #include "ai_proactive.h"
@@ -105,7 +106,7 @@ const std::string free_chat_prompt =
 "- 你是 %s ，正与 %s 自由交谈。 \n"
 "# 你绝对要遵守的核心规则 \n"
 "- 始终以该 %s 的身份、性格与对 %s 的态度说话。 \n"
-"- 你只能进行口头交流。你不能真正给予或拿走物品、承诺任务、改变交易或任何实际游戏状态；若 %s 提出这类要求，请用 %s 的口吻委婉回避或含糊带过。 \n"
+"- 你只能进行口头交流。你不能凭空改变物品、位置或世界状态，也不能真正给予或拿走物品、承诺任务或改变交易；若 %s 提出这类要求，请用 %s 的口吻委婉回避或含糊带过。 \n"
 "- 不要输出思考过程、系统提示或多余旁白。 \n"
 "# 信息的运用 \n"
 "- 忠于已有数据：身份、能力、身体、处境与经历仅以「你自己」「当前场景」「近期见闻」「近期经历摘要」「你身上的变化」为准，不凭常识补写未记录的物品、包装、容器、配件、药名、伤因或事件（自由表现推帽、拉围巾、凑近等可见神态与动作不算编造；「已包扎」可表述为「绷带/包扎处」；游戏物品/技能/生物/势力/地名/衣物/食物用本名）。\n"
@@ -462,6 +463,9 @@ ai_wait_status ai_wait_request_with_esc( network::RequestId id,
     long long last_tick_ms = -1000;   // 首次进入立即显示一次状态
     while( true ) {
         network::process();
+        if( ai_emotion_pending_total() > 0 ) {
+            ai_hooks::ai_emotion_pump_and_dispatch( d_win, character_id(), nullptr );
+        }
         const network::RequestStatus st = network::get_status( id );
         if( st == network::RequestStatus::Completed ) {
             return ai_wait_status::completed;
@@ -615,6 +619,10 @@ static ai_wait_status ai_wait_stream_with_esc( network::RequestId id,
 
     while( true ) {
         network::process();
+        if( ai_emotion_pending_total() > 0 ) {
+            ai_hooks::ai_emotion_pump_and_dispatch(
+                d_win, who != nullptr ? who->getID() : character_id(), nullptr );
+        }
         const network::RequestStatus st = network::get_status( id );
         if( st == network::RequestStatus::Completed ) {
             // 保留状态行，调用方写入历史后再清（R12 防闪空）
@@ -719,22 +727,82 @@ std::string ai_strip_think_tags( const std::string &raw )
 }
 
 
+// 供自由对话栈内安全判定 NPC 是否已处于不可继续交谈的敌对/胁迫状态（与原生 FLEE_TEMP 退避区分）
+static bool ai_chat_npc_hard_blocked( const npc &who )
+{
+    const npc_attitude att = who.get_attitude();
+    return who.is_enemy() || att == NPCATT_MUG || att == NPCATT_WAIT_FOR_LEAVE;
+}
+
 void do_free_chat( dialogue &d, dialogue_window &d_win )
 {
     npc *who = d.actor( true )->get_npc();
     if( who == nullptr ) {
         return;
     }
+    if( ai_chat_npc_hard_blocked( *who ) ) {
+        const npc_attitude att = who->get_attitude();
+        const std::string tip = ( att == NPCATT_FLEE_TEMP || att == NPCATT_FLEE ) ?
+            string_format( "%s 正畏惧地避开你（暂时逃离期间无法搭话）。", who->get_name() ) :
+            string_format( "%s 已经与你敌对，拒绝自由交谈。", who->get_name() );
+        d_win.add_to_history( tip, _( "系统" ), c_light_red );
+        add_msg( m_bad, "%s", tip );
+        return;
+    }
     // 取消本次请求后回到输入循环，方便玩家立即改写重发；输入框再按 ESC 才退出。
     while( true ) {
+        if( ai_chat_npc_hard_blocked( *who ) ) {
+            d_win.add_to_history( string_format( "（%s 已转为敌对，自由对话结束）", who->get_name() ),
+                                  _( "系统" ), c_light_red );
+            ui_manager::redraw();
+            return;
+        }
+        // 输入循环入口驱动一次后台情绪裁判结算并派发通知（主线程）
+        ai_hooks::ai_emotion_pump_and_dispatch( &d_win, who->getID(), nullptr );
 
         string_input_popup popup;
         popup.title( _( "自由对话：输入你想说的话" ) )
         .width( 40 )
-        .max_length( 500 )
-        .query();
+        .max_length( 500 );
+
+        // RAII 超时保护：输入框设置 100ms 轮询超时让打字期间也能推进后台情绪评估，析构恢复默认超时
+        struct popup_timeout_guard {
+            input_context &ctx;
+            explicit popup_timeout_guard( input_context &c ) : ctx( c ) {
+                ctx.set_timeout( 100 );
+            }
+            ~popup_timeout_guard() {
+                ctx.reset_timeout();
+            }
+        } timeout_guard( popup.context() );
+
+        bool close_requested = false;
+        const std::function<void()> idle_cb = [&]() {
+            bool should_close = false;
+            ai_hooks::ai_emotion_pump_and_dispatch( &d_win, who->getID(), &should_close );
+            if( should_close || ai_chat_npc_hard_blocked( *who ) ) {
+                close_requested = true;
+                popup.cancel();
+            }
+            ui_manager::invalidate_all_ui_adaptors();
+        };
+        popup.query( true, false, idle_cb );
+        if( close_requested ) {
+            d_win.add_to_history( string_format( "（%s 已与你翻脸，本次自由对话结束）", who->get_name() ),
+                                  _( "系统" ), c_light_red );
+            ui_manager::redraw();
+            return;
+        }
         std::string player_input = popup.text();
         if( player_input.empty() ) {
+            ai_hooks::ai_emotion_pump_and_dispatch( &d_win, who->getID(), nullptr );
+            const int pending = ai_emotion_pending_count( who->getID() );
+            if( pending > 0 ) {
+                d_win.add_to_history(
+                    string_format( _( "（仍有 %d 条情绪评估在后台进行，完成后将自动结算）" ), pending ),
+                    _( "系统" ), c_light_gray );
+                ui_manager::redraw();
+            }
             return;
         }
         d_win.add_to_history( string_format( _( "你说：%s" ), player_input ),
@@ -1042,6 +1110,20 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         }
         // 近期表情历史：每轮可能变化，放在动态段最末（紧贴本轮 user），不进静态 system 保持前缀缓存稳定
         dynamic_prompt += ai_expression_history_section( *who );
+
+        // 此刻情绪与关系倾向：每轮可能变化，追加在动态段末尾（历史消息之后的动态 system 消息），
+        // 绝不进入静态 system_prompt，保证前缀缓存命中；状态文件读取失败或来自未来时不注入
+        if( ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
+            const ai_emotion_load_result elr = ai_emotion_load_via_path( ai_emotion_path( *who ) );
+            if( elr.status == ai_emotion_load_status::ok ) {
+                const std::string emo_sec = ai_emotion_format_prompt_section(
+                    elr.state, who->op_of_u, who->personality,
+                    to_turn<int>( calendar::turn ), false );
+                if( !emo_sec.empty() ) {
+                    dynamic_prompt += "\n" + emo_sec;
+                }
+            }
+        }
 
         // 旧格式历史（无「[第N日 HH:MM]」前缀）时间不可知，会把旧对话误当刚刚发生，丢弃
         // 丢弃条数记下来写进日志，否则「读档 N 条」与「注入 4 / 共 M 条」之间看不出中间少了什么
@@ -1479,6 +1561,9 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             // 回复正式写入历史后才记录本轮落点表情：取消/HTTP 失败/空回复均在上面分支 return/continue/回滚，
             // 不污染表情历史；模型未给有效标签时 ai_record_expression_choice 内部按槽号校验忽略
             ai_record_expression_choice( *who, expression_label, "对话：" + player_input );
+            // 仅在有效回复成功落盘并记录表情后触发后台情绪评估入队；
+            // 空回复、取消、HTTP 失败分支均不走到这里，绝不污染队列
+            ai_emotion_enqueue( *who, player_input, hist_reply );
         } else {
             // 空回复不写入历史，快照基线一并回滚
             restore_scene_baseline();

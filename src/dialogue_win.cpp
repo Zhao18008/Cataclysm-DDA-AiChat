@@ -187,6 +187,13 @@ void dialogue_window::draw( const std::string &npc_name )
                                                    cur_color ).append( _( "整理记忆" ) );
                 print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
                                     formatted_text );
+                ++ycurrent;
+                if( ycurrent < getmaxy( d_win ) - 1 ) {
+                    formatted_text = formatted_hotkey( ctxt.get_desc( "AI_EMOTION_INFO", 1 ),
+                                                       cur_color ).append( _( "情绪详情" ) );
+                    print_colored_text( d_win, point( actions_xoffset, ycurrent ), cur_color, c_magenta,
+                                        formatted_text );
+                }
             }
         }
     }
@@ -298,6 +305,12 @@ void dialogue_window::set_affection_score( const int score )
 {
     affection_score_value = std::clamp( score, -100, 100 );
     has_affection_score = true;
+}
+
+void dialogue_window::set_ai_emotion_line( const std::string &text, const nc_color color )
+{
+    ai_emotion_line = text;
+    ai_emotion_line_color = color;
 }
 
 void dialogue_window::add_to_history( const std::string &text, const std::string &speaker_name,

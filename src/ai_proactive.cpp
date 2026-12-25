@@ -18,6 +18,7 @@
 #include "activity_type.h"
 #include "ai_cfg.h"
 #include "ai_context.h"
+#include "ai_emotion.h"
 #include "avatar.h"
 #include "calendar.h"
 #include "character.h"
@@ -1151,6 +1152,17 @@ std::string build_dynamic_prompt( npc &who, const ai_proactive_task &task,
     dyn += "\n# 当前触发事件\n- " + task.trigger_summary + "\n";
     if( !task.danger_hint.empty() ) {
         dyn += "[眼前危险提示] " + task.danger_hint + "（请优先顾及当前危险）\n";
+    }
+    // 情绪状态属于每轮可能变化的动态信息，追加在动态段末尾，不进静态 system_prompt
+    if( ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
+        const ai_emotion_load_result elr = ai_emotion_load_via_path( ai_emotion_path( who ) );
+        if( elr.status == ai_emotion_load_status::ok ) {
+            const std::string emo_sec = ai_emotion_format_prompt_section(
+                elr.state, who.op_of_u, who.personality, now_turn, true );
+            if( !emo_sec.empty() ) {
+                dyn += "\n" + emo_sec;
+            }
+        }
     }
     return dyn;
 }

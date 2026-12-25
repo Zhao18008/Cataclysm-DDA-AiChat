@@ -1417,18 +1417,26 @@ void dialogue_window::draw_character_sidebar( const std::string &npc_name )
         }
     }
 
+    // 心情状态行（情绪系统）：仅在设置非空文本时绘制，受底部边界保护且按列宽安全截断
+    if( !ai_emotion_line.empty() && text_y < getmaxy( d_win ) - 1 ) {
+        trim_and_print( d_win, point( status_left_x, text_y ), status_avail_w,
+                        ai_emotion_line_color, ai_emotion_line );
+        ++text_y;
+    }
+
     input_context ctxt( "DIALOGUE_CHOOSE_RESPONSE" );
     nc_color cur_color = c_magenta;
     std::string formatted_text;
 
     // 动作键两列排布：窗口较矮时单列会把最后几项挤出侧栏底部（越界守卫会静默跳过，
-    // 玩家就看不到入口）。两列把 7 项压到 4 行；侧栏过窄放不下两列时自动回退单列。
+    // 玩家就看不到入口）。两列把 10 项压到 5 行；侧栏过窄放不下两列时自动回退单列。
     struct sidebar_action {
         const char *action;
         const char *label;
     };
     static const sidebar_action actions[] = {
         { "AI_FREE_CHAT", "自由对话" },
+        { "AI_EMOTION_INFO", "情绪详情" },
         { "LOOK_AT", "Look at" },
         { "SIZE_UP_STATS", "Size up stats" },
         { "ASSESS_PERSONALITY", "Assess personality" },
@@ -1436,7 +1444,7 @@ void dialogue_window::draw_character_sidebar( const std::string &npc_name )
         { "CHECK_OPINION", "Check opinion" },
         { "AI_COMPRESS_MEMORY", "整理记忆" },
         { "AI_JOURNAL_SUMMARY", "总结经历" },
-        { "CYCLE_NPC_DISPLAY", "切换表情" }, // 仅在有表情包时显示，见下方 count 计算
+        { "CYCLE_NPC_DISPLAY", "切换表情" }, // 必须保持在最后一项：仅在有表情包时显示，见下方 count 计算
     };
     // 无表情包时不显示 C 提示，按键也无反应。
     const int action_count = static_cast<int>( sizeof( actions ) / sizeof( actions[0] ) )

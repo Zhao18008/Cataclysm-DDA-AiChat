@@ -3082,8 +3082,22 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
             action = ctxt.handle_input();
             evt = ctxt.get_raw_input();
             if( action == "AI_FREE_CHAT" || action == "AI_COMPRESS_MEMORY" ||
-                action == "AI_JOURNAL_SUMMARY" || action == "CYCLE_NPC_DISPLAY" ) {
+                action == "AI_JOURNAL_SUMMARY" || action == "CYCLE_NPC_DISPLAY" ||
+                action == "AI_EMOTION_INFO" ) {
                 if( ai_hooks::handle_dialogue_action( action, *this, d_win ) ) {
+                    // 自由对话期间（含输入框 idle_cb 等待期）翻脸/逃跑时直接结束整场对话回主地图，
+                    // 不 continue 回普通话题菜单；与 talk_effect_t::apply 在 8077 行返回 TALK_DONE 同源，
+                    // 由 avatar::talk_to 主循环（1699-1712 行）识别 TALK_DONE 置 d.done = true 并输出告别语。
+                    if( action == "AI_FREE_CHAT" ) {
+                        npc *chat_npc = actor( true )->get_npc();
+                        if( chat_npc != nullptr ) {
+                            const npc_attitude att = chat_npc->get_attitude();
+                            if( chat_npc->is_enemy() || att == NPCATT_MUG ||
+                                att == NPCATT_WAIT_FOR_LEAVE ) {
+                                return talk_topic( "TALK_DONE" );
+                            }
+                        }
+                    }
                     ui_manager::redraw();
                     continue;
                 }

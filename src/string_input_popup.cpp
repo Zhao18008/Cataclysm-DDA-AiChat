@@ -334,9 +334,10 @@ void string_input_popup::draw( ui_adaptor *const ui, const utf8_wrapper &ret,
     }
 }
 
-void string_input_popup::query( const bool loop, const bool draw_only )
+void string_input_popup::query( const bool loop, const bool draw_only,
+                                const std::function<void()> &idle_cb )
 {
-    query_string( loop, draw_only );
+    query_string( loop, draw_only, idle_cb );
 }
 
 template<typename T>
@@ -385,7 +386,8 @@ std::optional<int64_t> string_input_popup::query_int64_t( const bool loop, const
     return query_int_impl<int64_t>( *this, loop, draw_only );
 }
 
-const std::string &string_input_popup::query_string( const bool loop, const bool draw_only )
+const std::string &string_input_popup::query_string( const bool loop, const bool draw_only,
+        const std::function<void()> &idle_cb )
 {
     if( !custom_window && !w_full ) {
         create_window();
@@ -472,6 +474,20 @@ const std::string &string_input_popup::query_string( const bool loop, const bool
         }
 
         const std::string action = ctxt->handle_input();
+        // idle_cb 在 handle_input 返回后统一调用（覆盖 TIMEOUT / next_loop / 普通按键各分支）；
+        // 若回调请求关闭输入框（例如背景 NPC 翻脸），本轮直接按取消退出，不覆盖局部 ret/edit
+        if( idle_cb ) {
+            try {
+                idle_cb();
+            } catch( ... ) {
+                // 后台回调不允许打断输入循环
+            }
+        }
+        if( _canceled ) {
+            _text.clear();
+            _position = -1;
+            return _text;
+        }
         const input_event ev = ctxt->get_raw_input();
         ch = ev.type == input_event_t::keyboard_char ? ev.get_first_input() : 0;
         _handled = true;

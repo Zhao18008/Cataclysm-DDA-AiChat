@@ -143,6 +143,61 @@ void options_manager::add_options_ai()
          to_translation( "过程总结日志最多保留多少条记录（0~20）。设为 0 时清空旧记录并只推进采样游标，不再调用模型。" ),
          0, 20, 20 );
 
+    // 情绪与好感评估：独立配置与独立后台队列，默认关闭，不改变对话主流程等待时间
+    add( "启用情绪与好感评估", "ai", to_translation( "启用情绪与好感评估" ),
+         to_translation( "开启后，每轮有效自由对话落盘后在后台异步评估 NPC 的情绪与对玩家的好感倾向变化，"
+                         "并写入独立情绪状态文件。不影响对话回复本身的速度。" ),
+         false );
+
+    add( "情绪评估API地址", "ai", to_translation( "情绪评估API地址" ),
+         to_translation( "情绪评估专用的API地址，需兼容OpenAI协议格式。"
+                         "留空且开启「情绪评估未配置时回退通用模型」时沿用通用API地址。" ),
+         "", 100 );
+
+    add( "情绪评估密钥", "ai", to_translation( "情绪评估密钥" ),
+         to_translation( "填入情绪评估所用AI服务的API密钥。留空且允许回退时沿用通用密钥。" ),
+         "", 200 );
+
+    add( "情绪评估模型名称", "ai", to_translation( "情绪评估模型名称" ),
+         to_translation( "填入情绪评估所用AI服务的模型名称。建议选用响应快的小模型。留空且允许回退时沿用通用模型。" ),
+         "", 100 );
+
+    add( "情绪评估温度", "ai", to_translation( "情绪评估温度" ),
+         to_translation( "情绪评估时使用的温度。低温让JSON判定更稳定；不影响正常对话回复。" ),
+         0.0f, 1.0f, 0.2f, 0.1f );
+
+    add( "情绪评估思考模式", "ai", to_translation( "情绪评估思考模式" ),
+         to_translation( "情绪评估请求是否要求模型输出思考过程。"
+                         "「关闭」发送 thinking.type=disabled；「不发送」不带任何思考参数；"
+                         "「开启」发送 thinking.type=enabled；「关闭(enable_thinking)」只发送 enable_thinking=false。"
+                         "仅影响情绪评估。" ),
+    {
+        { 0, to_translation( "关闭" ) },
+        { 1, to_translation( "不发送" ) },
+        { 2, to_translation( "开启" ) },
+        { 3, to_translation( "关闭(enable_thinking)" ) },
+    },
+    0, 0 );
+
+    add( "情绪评估思考强度", "ai", to_translation( "情绪评估思考强度" ),
+         to_translation( "情绪评估时的推理强度。仅当「情绪评估思考模式」为「不发送」或「开启」时生效。" ),
+    {
+        { 0, to_translation( "不设置" ) },
+        { 1, to_translation( "低" ) },
+        { 2, to_translation( "中" ) },
+        { 3, to_translation( "高" ) },
+    },
+    0, 0 );
+
+    add( "情绪评估未配置时回退通用模型", "ai", to_translation( "情绪评估未配置时回退通用模型" ),
+         to_translation( "开启时，上方情绪评估的API地址、密钥、模型任一项留空则回退使用通用对话配置；"
+                         "关闭时严格要求地址与模型已单独填写，否则跳过情绪评估。" ),
+         true );
+
+    add( "情绪好感变化倍率", "ai", to_translation( "情绪好感变化倍率" ),
+         to_translation( "情绪评估结果对原生好感与情绪强度的影响倍率（0.0~2.0）。设为 0.0 时完全冻结结算。" ),
+         0.0f, 2.0f, 1.0f, 0.1f );
+
     // 用 int_map 而不是 int：值仍是 token 数，但设置里显示「1k」「128k」「1m」这类带单位的形式，
     // 比裸数字直观，也避免玩家填出 1500 这种既不是整 K 也不是整 M 的值
     // 上下文注入窗口与记忆压缩间隔，单位「轮」（1 轮 = 玩家 1 句 + AI 1 句 = 2 条消息）。
