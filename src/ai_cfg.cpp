@@ -31,6 +31,16 @@ const char *const OPT_JOURNAL_THINKING = "过程总结思考模式";
 const char *const OPT_JOURNAL_EFFORT = "过程总结思考强度";
 const char *const OPT_JOURNAL_MAX_ENTRIES = "过程总结保留条数";
 
+const char *const OPT_EMOTION_ENABLED = "启用情绪与好感评估";
+const char *const OPT_EMOTION_API_URL = "情绪评估API地址";
+const char *const OPT_EMOTION_API_KEY = "情绪评估密钥";
+const char *const OPT_EMOTION_MODEL = "情绪评估模型名称";
+const char *const OPT_EMOTION_TEMPERATURE = "情绪评估温度";
+const char *const OPT_EMOTION_THINKING_MODE = "情绪评估思考模式";
+const char *const OPT_EMOTION_THINKING_EFFORT = "情绪评估思考强度";
+const char *const OPT_EMOTION_FALLBACK_GENERIC = "情绪评估未配置时回退通用模型";
+const char *const OPT_EMOTION_SCALE = "情绪好感变化倍率";
+
 const char *const OPT_HISTORY_INJECT_ROUNDS = "历史注入轮数";
 const char *const OPT_COMPRESS_INTERVAL = "记忆压缩间隔轮数";
 const char *const OPT_MANUAL_KEEP_ROUNDS = "手动压缩保留轮数";

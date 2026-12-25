@@ -436,23 +436,9 @@ std::string npc_state_to_string( npc &who )
     out += "- 对" + get_player_character().get_name() + "的态度：" +
            npc_attitude_name( who.get_attitude() ) + "\n";
 
-    // 关系档位（与对话侧栏一致）；好感值公式同 Breeze npc::affection_score()（官方基线无此方法，本地复算）
-    const int aff = std::clamp( who.op_of_u.trust * 2 + who.op_of_u.value -
-                                who.op_of_u.fear * 2 - who.op_of_u.anger * 5, -100, 100 );
-    std::string rel = "漠不关心";
-    if( aff >= 60 ) {
-        rel = "充满爱意";
-    } else if( aff >= 40 ) {
-        rel = "信任";
-    } else if( aff >= 20 ) {
-        rel = "友好";
-    } else if( aff <= -60 ) {
-        rel = "憎恨";
-    } else if( aff <= -40 ) {
-        rel = "厌恶";
-    } else if( aff <= -20 ) {
-        rel = "反感";
-    }
+    // 关系档位与派生好感分统一收口在 ai_emotion.cpp，与对话侧栏一致
+    const int aff = ai_calc_affection( who.op_of_u );
+    const std::string rel = ai_affection_label( aff );
     out += string_format( "- 对%s的关系：%s（好感值 %d，范围 -100~100）\n",
                           get_player_character().get_name(), rel, aff );
     // 有自定义自由对话提示词（ai_free_chat_prompt）时，人物性格以玩家写的提示词为准，
@@ -5731,45 +5717,6 @@ static std::string ai_journal_clip( const std::string &s, size_t max_chars )
     return ai_journal_truncate_chars( s, max_chars - 1 ) + "…";
 }
 
-// 从字符串里取第一个整数（跳过前面的冒号/空白等）；兼容半角/全角逗号千分位与防 int 溢出。
-// 没有数字返回 -1。
-static int ai_journal_first_int( const std::string &s )
-{
-    size_t i = 0;
-    while( i < s.size() && !( s[i] >= '0' && s[i] <= '9' ) &&
-           !( s[i] == '-' && i + 1 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '9' ) ) {
-        ++i;
-    }
-    if( i >= s.size() ) {
-        return -1;
-    }
-    bool neg = false;
-    if( s[i] == '-' ) {
-        neg = true;
-        ++i;
-    }
-    long long v = 0;
-    for( ; i < s.size(); ++i ) {
-        const char c = s[i];
-        if( c >= '0' && c <= '9' ) {
-            v = v * 10 + ( c - '0' );
-            if( v > 2147483647LL ) {
-                v = 2147483647LL;
-            }
-        } else if( c == ',' ) {
-            continue; // 千分位分隔符
-        } else if( c == '\xEF' && i + 2 < s.size() &&
-                   static_cast<unsigned char>( s[i + 1] ) == 0xBC &&
-                   static_cast<unsigned char>( s[i + 2] ) == 0x8C ) {
-            i += 2; // 全角逗号「，」
-            continue;
-        } else {
-            break;
-        }
-    }
-    return static_cast<int>( neg ? -v : v );
-}
-
 // 分段的整数解析（跳过分隔符直到数字或到 end），与游标口径一致兼容半角/全角逗号并防溢出。
 // 起点无数字返回 -1。
 static int ai_journal_parse_int_at( const char *p, const char *&end_out )
@@ -5942,7 +5889,7 @@ ai_journal_file ai_journal_parse_text( const std::string &text )
             if( t.empty() || t[0] == '#' ) {
                 // 版本标记与缺口注释（# 格式版本: 1 / # gap: 回合 X~Y 未在内存窗口内）
                 if( t.rfind( "# 格式版本:", 0 ) == 0 || t.rfind( "# 格式版本：", 0 ) == 0 ) {
-                    const int v = ai_journal_first_int( t );
+                    const int v = ai_parse_first_int( t );
                     if( v >= 0 ) {
                         out.format_version = v;
                     }
@@ -5952,7 +5899,7 @@ ai_journal_file ai_journal_parse_text( const std::string &text )
                 continue;
             }
             if( t.rfind( "上次采样回合", 0 ) == 0 ) {
-                const int v = ai_journal_first_int( t );
+                const int v = ai_parse_first_int( t );
                 if( v >= 0 ) {
                     out.last_sampled_turn = v;
                 }
@@ -6423,7 +6370,7 @@ ai_journal_sample ai_journal_select_head_chunks( const std::vector<std::string> 
     std::vector<int> group_turns;
     for( const std::string &line : lines ) {
         const size_t pos = line.find( " | 回合 " );
-        const int turn = pos == std::string::npos ? -1 : ai_journal_first_int( line.substr( pos ) );
+        const int turn = pos == std::string::npos ? -1 : ai_parse_first_int( line.substr( pos ) );
         if( groups.empty() || group_turns.back() != turn ) {
             groups.emplace_back();
             group_turns.push_back( turn );
@@ -6483,7 +6430,7 @@ ai_journal_sample ai_journal_select_head_chunks( const std::vector<std::string> 
         const std::string &last = result.kept_lines.back();
         const size_t pos = last.find( " | 回合 " );
         result.covered_max_turn = pos == std::string::npos ? -1 :
-                                  ai_journal_first_int( last.substr( pos ) );
+                                  ai_parse_first_int( last.substr( pos ) );
     }
     return result;
 }

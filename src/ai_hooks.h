@@ -40,7 +40,7 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
 // 对话结束：触发对话结束压缩（未满轮数内部直接返回）并按需保存摘要。
 void finish_talk_session( npc &who );
 
-// 注册 4 个 AI 对话动作（AI_FREE_CHAT / AI_COMPRESS_MEMORY / AI_JOURNAL_SUMMARY / CYCLE_NPC_DISPLAY）
+// 注册 5 个 AI 对话动作（AI_FREE_CHAT / AI_COMPRESS_MEMORY / AI_JOURNAL_SUMMARY / AI_EMOTION_INFO / CYCLE_NPC_DISPLAY）
 void register_dialogue_actions( input_context &ctxt );
 
 // 处理一个 AI 对话动作；返回 true 表示已消费该 action（调用方 continue）。

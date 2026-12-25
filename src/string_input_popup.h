@@ -211,6 +211,10 @@ class string_input_popup // NOLINT(cata-xy)
         /**@{*/
         string_input_popup &context( input_context &ctxt );
         input_context &context() const {
+            // 支持在 query() 前预取 context 设置超时等参数（默认懒创建）
+            if( !ctxt ) {
+                const_cast<string_input_popup *>( this )->create_context();
+            }
             return *ctxt;
         }
         /**
@@ -259,10 +263,13 @@ class string_input_popup // NOLINT(cata-xy)
          * @return @ref text()
          */
         /**@{*/
-        void query( bool loop = true, bool draw_only = false );
+        // idle_cb：每次 handle_input() 返回后（含超时返回）执行的后台回调，默认空不影响既有调用
+        void query( bool loop = true, bool draw_only = false,
+                    const std::function<void()> &idle_cb = {} );
         std::optional<int> query_int( bool loop = true, bool draw_only = false );
         std::optional<int64_t> query_int64_t( bool loop = true, bool draw_only = false );
-        const std::string &query_string( bool loop = true, bool draw_only = false );
+        const std::string &query_string( bool loop = true, bool draw_only = false,
+                const std::function<void()> &idle_cb = {} );
         std::optional<tripoint_abs_omt> query_coordinate_abs_impl( bool loop = true,
                 bool draw_only = false );
         /**@}*/
@@ -282,6 +289,10 @@ class string_input_popup // NOLINT(cata-xy)
         }
         void confirm() {
             _confirmed = true;
+        }
+        // 主动请求关闭输入框：配合 idle_cb 在下一轮 handle_input 返回后立即按取消退出
+        void cancel() {
+            _canceled = true;
         }
         /**
          * Returns false if the last input was unhandled. Useful to avoid handling

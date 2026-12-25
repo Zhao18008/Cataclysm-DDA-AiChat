@@ -69,6 +69,8 @@ class dialogue_window
         void set_temporary_image( SDL_Texture *image );
         void reset_temporary_image();
         void set_affection_score( int score );
+        // 侧栏「心情:...」紧凑情绪状态行（空串 = 不显示），只缓存字符串不做文件 IO
+        void set_ai_emotion_line( const std::string &text, nc_color color = c_light_gray );
         // 当前表情显示名；非空时立绘窗口显示标签，并在动作列表加 C 切换提示。
         void set_expression_label( const std::string &label );
         // 当前士气档位描述（如「当前:感到不快(35)」），显示在立绘窗口边框顶行右侧。
@@ -110,6 +112,8 @@ class dialogue_window
         int separator_y = 0;
         int affection_score_value = 0;
         bool has_affection_score = false;
+        std::string ai_emotion_line;
+        nc_color ai_emotion_line_color = c_light_gray;
         std::string expression_label; // 当前表情名，空 = 无表情包
         std::string expression_mood;  // 当前士气档位描述，空 = 不显示
         nc_color expression_mood_color = c_light_gray; // 档位描述整行颜色

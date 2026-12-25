@@ -17,6 +17,7 @@
 #include "network.h"
 
 class npc;
+struct npc_opinion;
 class dialogue_window;
 struct dialogue;
 
@@ -103,6 +104,9 @@ ai_summary_block ai_summary_block_of( const npc &who );
 std::optional<ai_summary_block> ai_summary_load( npc &who );
 bool ai_summary_save( npc &who, const ai_summary_block &blk );
 std::string ai_trim( const std::string &s );
+// 从字符串里取第一个整数（跳过冒号/空白），兼容半角与全角逗号千分位、防 int 溢出。
+// 无数字返回 -1；若需区分「无数字」与真实的 -1，可传 found 接收是否命中。
+int ai_parse_first_int( const std::string &s, bool *found = nullptr );
 std::string ai_section( const std::string &text, const std::string &tag,
                         const std::string &next_tag );
 bool ai_slots_has_content( const std::string &slots );
@@ -137,6 +141,10 @@ bool ai_journal_is_auto_checked();
 void ai_journal_mark_auto_checked( bool v = true );
 void ai_journal_reset_auto_checked();
 void ai_journal_log( const std::string &line );
+
+// ---- 派生好感（ai_emotion.cpp，纯逻辑）----
+int ai_calc_affection( const npc_opinion &op );
+std::string ai_affection_label( int score );
 
 // ---- 自由聊天（ai_chat.cpp）----
 void do_free_chat( dialogue &d, dialogue_window &d_win );
