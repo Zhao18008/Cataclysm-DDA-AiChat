@@ -40,6 +40,7 @@
 #include "addiction.h"
 #include "assign.h"
 #include "auto_pickup.h"
+#include "ai_util.h"
 #include "avatar.h"
 #include "basecamp.h"
 #include "bionics.h"

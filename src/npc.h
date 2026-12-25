@@ -753,9 +753,6 @@ std::string convert_talk_topic( talk_topic_enum old_value );
 
 class npc_template;
 
-// AI 调试日志路径：首次调用时建立 ai_chat_logs 目录并生成 log_<时间戳>.txt，进程内所有轮次复用同一文件
-const std::string &ai_chat_log_path();
-
 class npc : public Character
 {
     public:

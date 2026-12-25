@@ -30,7 +30,6 @@ class dialogue_window
 {
     public:
         dialogue_window();
-        ~dialogue_window();
         void resize( ui_adaptor &ui );
         void draw( const std::string &npc_name );
 
@@ -65,6 +64,7 @@ class dialogue_window
         std::string debug_topic_name;
 
         // 立绘/角色侧栏（移植自 Breeze）
+        // 纹理所有权归 ai_portrait_session：dialogue_window 只保存非拥有指针，不销毁任何纹理。
         void set_image( SDL_Texture *image );
         void set_temporary_image( SDL_Texture *image );
         void reset_temporary_image();
@@ -95,9 +95,9 @@ class dialogue_window
             std::string text;
         };
 
+        // 非拥有指针：由 ai_portrait_session 拥有并销毁
         SDL_Texture *image = nullptr;
         SDL_Texture *base_image = nullptr;
-        SDL_Texture *temporary_image = nullptr;
 
         bool sidebar_enabled = false;
         int sidebar_width = 0;
@@ -145,4 +145,7 @@ class dialogue_window
         nc_color default_color() const;
         void print_header( const std::string &name ) const;
 };
+
+// 等待网络请求时的临时状态提示（不进入对话历史），定义在 dialogue_win.cpp。
+void dialogue_window_set_wait_status( const std::string &text );
 #endif // CATA_SRC_DIALOGUE_WIN_H

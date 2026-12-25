@@ -30,6 +30,7 @@
 
 #include <flatbuffers/util.h>
 
+#include "ai_hooks.h"
 #include "cached_options.h"
 #include "cata_path.h"
 #include "color.h"
@@ -134,9 +135,6 @@ int start_logger( const char *app_name )
 
 #endif //__ANDROID__
 
-// 清理后台任务（npctalk.cpp 定义）：退出 / 回主菜单时取消未完成的后台压缩请求
-void ai_clear_background_tasks();
-
 namespace
 {
 
@@ -155,8 +153,7 @@ void exit_handler( int s )
         g.reset();
 
         // 退出前先中止后台压缩任务，再释放所有未完成的 curl easy/multi handle
-        ai_clear_background_tasks();
-        network::cleanup();
+        ai_hooks::shutdown();
 
         catacurses::endwin();
 
@@ -873,7 +870,7 @@ int main( int argc, const char *argv[] )
         get_event_bus().send<event_type::game_begin>( getVersionString() );
         while( !do_turn() ) {}
         // 退出到主菜单：丢弃本局遗留的后台压缩任务，避免下一局写错存档
-        ai_clear_background_tasks();
+        ai_hooks::reset_session_tasks();
     }
 
     exit_handler( -999 );

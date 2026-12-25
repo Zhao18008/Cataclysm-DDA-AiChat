@@ -1,0 +1,540 @@
+#include "ai_hooks.h"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <ctime>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "ai_cfg.h"
+#include "ai_context.h"
+#include "ai_internal.h"
+#include "ai_portrait.h"
+#include "ai_proactive.h"
+#include "ai_util.h"
+#include "avatar.h"
+#include "calendar.h"
+#include "catacharset.h"
+#include "character.h"
+#include "cursesdef.h"
+#include "dialogue.h"
+#include "dialogue_win.h"
+#include "filesystem.h"
+#include "game.h"
+#include "input.h"
+#include "input_context.h"
+#include "messages.h"
+#include "network.h"
+#include "npc.h"
+#include "options.h"
+#include "output.h"
+#include "path_info.h"
+#include "popup.h"
+#include "string_formatter.h"
+#include "talker.h"
+#include "translations.h"
+#include "ui_manager.h"
+#include "uilist.h"
+
+// ===== AI 子系统门面实现（从 npctalk.cpp / npc.cpp / npctrade.cpp / game.cpp 等抽出的薄钩子）=====
+
+namespace ai_hooks
+{
+
+talk_session_guard::talk_session_guard( npc *who ) : who( who )
+{
+    ai_journal_reset_auto_checked();
+    if( who != nullptr ) {
+        // 埋点 A：对话开头就写 dialog 记录，确保告别语 say() 执行时表里已有记录
+        // （对话循环遇到 TALK_DONE 时先 say 告别语，而守卫到 talk_to 末尾才析构）。
+        // 本场若刚交易过，ai_note_social 内部的 5-turn 保护会保留 trade 记录。
+        ai_note_social( *who, ai_social_kind::dialog, 0 );
+    }
+}
+
+talk_session_guard::~talk_session_guard()
+{
+    if( who != nullptr ) {
+        who->ai_last_talk_turn = to_turn<int>( calendar::turn );
+    }
+}
+
+std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_window &d_win )
+{
+#if defined( TILES )
+    SDL_Texture *image = nullptr;
+    std::string expression_label; // 当前表情名，供对话窗口显示
+    if( who != nullptr && ai_cfg::get_bool( ai_cfg::OPT_SHOW_SPECIAL_NPC_IMAGE ) ) {
+        std::string character_name = who->get_name();
+        const int npc_id = who->getID().get_value();
+
+        if( !who->portrait_id.empty() ) {
+            std::string portrait_key = who->portrait_id;
+            image = get_character_picture( portrait_key );
+        }
+        if( image == nullptr ) {
+            image = get_character_picture( character_name );
+        }
+        // ===== 多表情立绘：手动锁定 > 士气档位 > 状态规则 > manifest 默认槽 > 单图兜底 =====
+        // 仅当选项开启且角色目录下有表情包时生效；否则走原有 AI 动态立绘路径。
+        if( image == nullptr && ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) ) {
+            const std::string portrait_key = who->portrait_id.empty()
+                                             ? character_name : who->portrait_id;
+            if( !get_character_expression_slots( portrait_key ).empty() ) {
+                const expression_manifest manifest = load_expression_manifest( portrait_key );
+                int slot = -1;
+                // 1. 玩家锁定槽（模板/存档预设；按 C 临时切换不写这里）
+                if( who->portrait_slot >= 0 ) {
+                    slot = who->portrait_slot;
+                }
+                // 2. 士气档位：按 morale_word 档位匹配文件名末尾情绪词，同档随机
+                if( slot < 0 ) {
+                    slot = match_expression_morale( portrait_key, *who );
+                }
+                // 3. NPC 状态规则（数据驱动，读 manifest 的 when 条件）
+                if( slot < 0 ) {
+                    slot = match_expression_rule( manifest, *who );
+                }
+                // 4. manifest 默认槽；未指定则由加载层用 1 号/最小编号兜底
+                if( slot < 0 ) {
+                    slot = manifest.default_slot;
+                }
+                image = get_character_expression( portrait_key, slot );
+                if( image != nullptr ) {
+                    expression_label = get_character_expression_label( portrait_key, slot );
+                }
+            }
+        }
+        if( image == nullptr ) {
+            std::string current_prompt = build_prompt( *who, true );
+            bool need_update = false;
+            std::string image_path;
+            bool has_existing_image = false;
+
+            if( npc_id > 0 ) {
+                image_path = get_npc_dynamic_picture_path( npc_id );
+                image = get_npc_dynamic_picture( npc_id );
+                has_existing_image = ( image != nullptr );
+
+                if( has_existing_image && who->BUILT_ai_prompt_for_image != current_prompt ) {
+                    need_update = true;
+                }
+            }
+
+            if( ai_cfg::get_bool( ai_cfg::OPT_GENERATE_PORTRAIT ) && ( image == nullptr || need_update ) ) {
+                network::RequestId req_id = 0;
+                std::string waiting_msg;
+
+                if( has_existing_image && need_update ) {
+                    waiting_msg = string_format( _( "正在生成 %s 的新立绘..." ), character_name );
+                    std::string edit_prompt =
+                        "修改这个完全相同的角色，为其更换新的服装和装备。请保持其面部、体型不变：" + current_prompt;
+                    req_id = network::start_pollinations_image_edit_request( edit_prompt, image_path );
+                } else {
+                    waiting_msg = string_format( _( "正在为 %s 生成首次立绘..." ), character_name );
+                    req_id = network::start_pollinations_image_request( current_prompt );
+                }
+
+                catacurses::window w_wait_border = catacurses::newwin( 5, waiting_msg.length() + 6,
+                                                  point( TERMX / 2 - ( waiting_msg.length() + 6 ) / 2, TERMY / 2 - 2 ) );
+                catacurses::window w_wait = catacurses::newwin( 3, waiting_msg.length() + 4,
+                                             point( TERMX / 2 - ( waiting_msg.length() + 4 ) / 2 + 1, TERMY / 2 - 1 ) );
+                draw_border( w_wait_border );
+                center_print( w_wait_border, 1, c_light_gray, waiting_msg );
+                wnoutrefresh( w_wait_border );
+                wnoutrefresh( w_wait );
+                wrefresh( w_wait_border );
+                wrefresh( w_wait );
+
+                while( true ) {
+                    network::process();
+                    if( network::get_status( req_id ) == network::RequestStatus::Completed ) {
+                        network::RequestResult result = network::get_result( req_id );
+                        const size_t last_slash = image_path.find_last_of( "/\\" );
+                        if( last_slash != std::string::npos ) {
+                            assure_dir_exist( image_path.substr( 0, last_slash ) );
+                        }
+                        if( network::parse_pollinations_image_response( result.response_body, image_path ) ) {
+                            who->BUILT_ai_prompt_for_image = current_prompt;
+                            image = get_npc_dynamic_picture( npc_id );
+                        } else {
+                            add_msg( m_bad, string_format( "AI图片解析失败！HTTP状态码：%d",
+                                                           result.http_code ) );
+                        }
+                        network::release_request( req_id );
+                        break;
+                    } else if( network::get_status( req_id ) == network::RequestStatus::Failed ) {
+                        network::RequestResult result = network::get_result( req_id );
+                        add_msg( m_bad, string_format( "AI图片请求失败！HTTP状态码：%d", result.http_code ) );
+                        network::release_request( req_id );
+                        break;
+                    }
+                    inp_mngr.pump_events();
+                    std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
+                }
+
+                werase( w_wait_border );
+                wnoutrefresh( w_wait_border );
+                wrefresh( w_wait_border );
+            }
+        }
+    }
+
+    auto session = std::make_unique<ai_portrait_session>();
+    session->set_base_image( d_win, image );
+    // 开场角标：玩家锁定槽标 [手动]，否则按士气档位标 [士气]
+    {
+        const bool manual = who != nullptr && who->portrait_slot >= 0;
+        d_win.set_expression_label(
+            format_expression_badge( expression_label, manual ? "手动" : "士气" ) );
+    }
+    // 士气下沉至侧栏（与「关系:」同风格）：解除 !expression_label.empty() 绑定，
+    // 无表情包的 NPC 也统一展示士气；who 为空则由 helper 清空。
+    update_dialogue_expression_mood( d_win, who );
+
+    return session;
+#else
+    ( void )who;
+    ( void )d_win;
+    return nullptr;
+#endif
+}
+
+void finish_talk_session( npc &who )
+{
+    // 对话结束：玩家已经离开对话界面，此时压缩的等待不会挡住连续发言。
+    // 未攒满设定轮数时 ai_compress_if_needed 内部直接返回，不会发请求。
+    ai_compress_if_needed( who, false );
+    // 摘要写盘统一放在这里：压缩过就用新内容，没压缩则与内存一致。
+    // 只有内存摘要非空才写：避免给从未压缩过的 NPC 凭空生成空壳摘要文件。
+    if( !who.ai_chat_slots.empty() ) {
+        ai_summary_save( who, ai_summary_block_of( who ) );
+    }
+}
+
+void register_dialogue_actions( input_context &ctxt )
+{
+    ctxt.register_action( "AI_FREE_CHAT" );
+    ctxt.register_action( "AI_COMPRESS_MEMORY" );
+    ctxt.register_action( "AI_JOURNAL_SUMMARY" );
+    ctxt.register_action( "CYCLE_NPC_DISPLAY" );
+}
+
+bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_window &d_win )
+{
+            if( action == "AI_FREE_CHAT" ) {
+                do_free_chat( d, d_win );
+                ui_manager::redraw();
+                return true;
+            }
+            if( action == "AI_COMPRESS_MEMORY" ) {
+                if( npc *ai_npc = d.actor( true )->get_npc() ) {
+                    // 合并成单级全量后，每次整理都是从完整原文重建，耗时只与历史条数有关。
+                    // 直接把条数报出来，避免界面停在提示上被当成卡死。
+                    d_win.add_to_history(
+                        string_format( _( "正在整理记忆（全量重建，历史 %d 条）…（按 ESC 取消）" ),
+                                       static_cast<int>( ai_npc->ai_chat_history.size() ) ),
+                        _( "系统" ), c_yellow );
+                    ui_manager::redraw();
+                    const std::string result = ai_compress_if_needed( *ai_npc, true, &d_win );
+                    if( !result.empty() ) {
+                        d_win.add_to_history( result, _( "系统" ), c_light_gray );
+                        ui_manager::redraw();
+                    }
+                }
+                return true;
+            }
+            if( action == "AI_JOURNAL_SUMMARY" ) {
+                if( npc *ai_npc = d.actor( true )->get_npc() ) {
+                    const int now = to_turn<int>( calendar::turn );
+                    const ai_journal_file jf = ai_journal_load( *ai_npc );
+                    const int last = jf.last_sampled_turn;
+                    const int two_hours = to_turns<int>( 2_hours );
+                    uilist menu;
+                    menu.title = _( "总结近期经历（测试）" );
+                    menu.text = last > 0
+                                 ? string_format( _( "上次采样回合：%d（%s）" ), last,
+                                                  ai_time_stamp( time_point::from_turn( last ) ).c_str() )
+                                 : _( "尚无过程总结记录，首次自动窗口封顶最近 2 小时" );
+                    menu.addentry( 0, true, 'a', _( "上次记录至今（若尚未记录则封顶最近 2 小时）" ) );
+                    menu.addentry( 1, true, 'b', _( "最近 30 分钟" ) );
+                    menu.addentry( 2, true, 'c', _( "最近 2 小时" ) );
+                    menu.addentry( 3, true, 'd', _( "最近半天（6 小时）" ) );
+                    menu.query();
+                    if( menu.ret >= 0 && menu.ret <= 3 ) {
+                        if( menu.ret == 0 && last > 0 && now <= last ) {
+                            // 对话期间游戏时间不推进：明确提示，不再用 last + 1 > now 打印倒挂区间
+                            const std::string tip = _( "自上次采样以来游戏时间未推进，暂无新消息" );
+                            d_win.add_to_history( tip, _( "系统" ), c_light_gray );
+                            std::ofstream log( ai_chat_log_path(), std::ios::app );
+                            if( log.is_open() ) {
+                                log << string_format(
+                                        "[过程采样] 触发=手动 跳过：自上次采样以来游戏时间未推进（上次=%d，现在=%d）\n",
+                                        last, now );
+                            }
+                            popup( tip );
+                            ui_manager::redraw();
+                        } else {
+                            int min_turn = now - two_hours;
+                            if( menu.ret == 0 ) {
+                                min_turn = last > 0 ? last + 1 : now - two_hours;
+                            } else if( menu.ret == 1 ) {
+                                min_turn = now - to_turns<int>( 30_minutes );
+                            } else if( menu.ret == 2 ) {
+                                min_turn = now - two_hours;
+                            } else if( menu.ret == 3 ) {
+                                min_turn = now - to_turns<int>( 6_hours );
+                            }
+                            min_turn = std::max( 0, min_turn );
+                            d_win.add_to_history( _( "正在总结近期经历…（按 ESC 取消）" ),
+                                                  _( "系统" ), c_yellow );
+                            ui_manager::redraw();
+                            const ai_journal_run_result jr =
+                                ai_journal_summarize( *ai_npc, min_turn, now, true, 1, &d_win );
+                            if( jr.ok ) {
+                                // 手动总结已成功推进游标：本场对话不再触发自动总结，避免同区间重复
+                                ai_journal_mark_auto_checked();
+                            }
+                            d_win.add_to_history( jr.ui_text, _( "系统" ), c_light_gray );
+                            // 未配置时只记日志与历史提示，不弹窗；其余情况弹窗展示采样条数、耗时与摘要
+                            if( !jr.skipped_unconfigured ) {
+                                std::string popup_text = jr.ui_text;
+                                if( jr.cancelled ) {
+                                    popup_text = _( "已取消过程总结\n游标未推进。" );
+                                } else if( jr.ok ) {
+                                    popup_text = string_format(
+                                                     _( "过程总结完成\n原始 %d 条 / 保留 %d 条 / 耗时 %.2f 秒\n%s\n\n%s" ),
+                                                     jr.sample.raw_in_range_count, jr.sample.kept_count,
+                                                     static_cast<double>( jr.elapsed_ms ) / 1000.0,
+                                                     jr.header.c_str(), jr.summary.c_str() );
+                                } else if( jr.failed ) {
+                                    popup_text = string_format( _( "过程总结失败：%s\n游标未推进。" ),
+                                                                jr.error.c_str() );
+                                }
+                                popup( popup_text );
+                            }
+                            ui_manager::redraw();
+                        }
+                    }
+                }
+                return true;
+            }
+            if( action == "CYCLE_NPC_DISPLAY" ) {
+#if defined( TILES )
+                // 手动切换多表情：只在选项开启且角色装了表情包时生效。
+                // 当前槽按角色名记在内存里（不写存档），关对话/关游戏即失效。
+                if( ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) ) {
+                    if( npc *portrait_npc = d.actor( true )->get_npc() ) {
+                        const std::string portrait_key = portrait_npc->portrait_id.empty()
+                                                         ? portrait_npc->get_name() : portrait_npc->portrait_id;
+                        const std::vector<int> slots = get_character_expression_slots( portrait_key );
+                        if( !slots.empty() ) {
+                            static std::map<std::string, int> display_slot; // 角色名 → 当前槽，缺席 = 未切换过
+                            const auto rec = display_slot.find( portrait_key );
+                            size_t next;
+                            if( rec == display_slot.end() ) {
+                                // 首次切换：从默认槽（1 号或最小编号）开始
+                                const int default_slot = std::binary_search( slots.begin(), slots.end(), 1 ) ? 1 : slots.front();
+                                next = static_cast<size_t>( std::find( slots.begin(), slots.end(), default_slot ) - slots.begin() );
+                            } else {
+                                const auto it = std::find( slots.begin(), slots.end(), rec->second );
+                                next = ( it == slots.end() ) ? 0 :
+                                       ( static_cast<size_t>( it - slots.begin() ) + 1 ) % slots.size();
+                            }
+                            const int cur = slots[next];
+                            display_slot[portrait_key] = cur;
+                            SDL_Texture *tex = get_character_expression( portrait_key, cur );
+                            if( tex != nullptr ) {
+                                ai_portrait_set_temporary_image( d_win, tex );
+                                d_win.set_expression_label( format_expression_badge(
+                                            get_character_expression_label( portrait_key, cur ),
+                                            "手动" ) );
+                                update_dialogue_expression_mood( d_win, portrait_npc );
+                            }
+                        }
+                    }
+                }
+#endif
+                ui_manager::redraw();
+                return true;
+            }
+
+    return false;
+}
+
+// 好感值：与 Breeze 原版 npc::affection_score() 完全一致（官方基线无此方法，本地复算）
+static int npc_affection_score( const npc &who )
+{
+    const int score = who.op_of_u.trust * 2 + who.op_of_u.value -
+                      who.op_of_u.fear * 2 - who.op_of_u.anger * 5;
+    return std::clamp( score, -100, 100 );
+}
+
+void update_dialogue_affection( npc &who, dialogue_window &d_win )
+{
+    d_win.set_affection_score( npc_affection_score( who ) );
+}
+
+void polish_dialogue_response( dialogue &d, dialogue_window &d_win, std::string &challenge )
+{
+    npc *polish_speaker = d.actor( true )->get_npc();
+    if( ai_cfg::get_bool( ai_cfg::OPT_POLISH_ENABLED ) && polish_speaker != nullptr &&
+        !d_win.is_computer && !d_win.is_not_conversation ) {
+        network::RequestId requ_id = network::start_pollinations_request(
+                                         build_prompt( *polish_speaker ), "npc说：" + challenge );
+        const ai_wait_status polish_wait =
+            ai_wait_request_with_esc( requ_id, &d_win, _( "正在润色回复" ) );
+        if( polish_wait == ai_wait_status::completed ) {
+            const network::RequestResult result = network::get_result( requ_id );
+            const std::string polished = network::parse_pollinations_response(
+                                             result.response_body,
+                                             ai_cfg::get_bool( ai_cfg::OPT_SHOW_TOKEN_USAGE ) );
+            {
+                std::ofstream log( ai_chat_log_path(), std::ios::app );
+                if( log.is_open() ) {
+                    log << "\n[润色 http " << result.http_code << "]";
+                    if( polished.empty() ) {
+                        log << " 解析为空 " << ai_elapsed_text( result.elapsed_ms )
+                            << "，原始响应：\n" << result.response_body << "\n";
+                    } else {
+                        log << " 正常解析 " << ai_elapsed_text( result.elapsed_ms ) << "\n";
+                    }
+                }
+            }
+            if( !polished.empty() ) {
+                challenge = polished;
+            } else {
+                // 请求失败时保留原回复，避免把 NPC 的台词清空
+                add_msg( m_bad, string_format( _( "AI润色返回异常（HTTP %d）：%s" ),
+                                               result.http_code,
+                                               result.response_body.substr( 0, 200 ) ) );
+            }
+            network::release_request( requ_id );
+        } else if( polish_wait == ai_wait_status::cancelled ) {
+            const network::RequestResult result = network::get_result( requ_id );
+            {
+                std::ofstream log( ai_chat_log_path(), std::ios::app );
+                if( log.is_open() ) {
+                    log << "\n[润色] [已取消] "
+                        << ai_elapsed_text( result.elapsed_ms ) << "\n";
+                }
+            }
+            network::release_request( requ_id );
+            // 取消润色：保留原回复 challenge，不弹错误提示
+        } else {
+            const network::RequestResult result = network::get_result( requ_id );
+            {
+                std::ofstream log( ai_chat_log_path(), std::ios::app );
+                if( log.is_open() ) {
+                    log << "\n[润色 http " << result.http_code << "] 请求失败 "
+                        << ai_elapsed_text( result.elapsed_ms );
+                    if( !result.error_message.empty() ) {
+                        log << "：" << result.error_message;
+                    }
+                    log << "\n";
+                }
+            }
+            add_msg( m_bad, result.response_body );
+            network::release_request( requ_id );
+        }
+    }
+
+}
+
+void pump_background( bool on_game_turn )
+{
+    network::pump_background();
+    ai_poll_background_tasks();
+    ai_proactive_poll();
+    if( on_game_turn ) {
+        ai_proactive_on_turn();
+    }
+}
+
+bool tick_proactive_toast()
+{
+    if( ai_proactive_tick() ) {
+        g->invalidate_main_ui_adaptor();
+        ui_manager::redraw_invalidated();
+        refresh_display();
+        return true;
+    }
+    return false;
+}
+
+void reset_session_tasks()
+{
+    ai_clear_background_tasks();
+}
+
+void shutdown()
+{
+    ai_clear_background_tasks();
+    network::cleanup();
+}
+
+void on_trade_completed( npc &np, int paid_cents, int got_cents )
+{
+    ai_note_social( np, ai_social_kind::trade, paid_cents, got_cents );
+
+    // C 菜单交易后 NPC 不会 say()，金额无处显示；成交当场输出并标记，say() 只留前缀不重复
+    std::string amt;
+    if( paid_cents > 0 && got_cents > 0 ) {
+        amt = string_format( "以价值$%.2f的物品换得价值$%.2f的物品", paid_cents / 100.0, got_cents / 100.0 );
+    } else if( paid_cents > 0 ) {
+        amt = string_format( "付出了价值$%.2f的物品", paid_cents / 100.0 );
+    } else if( got_cents > 0 ) {
+        amt = string_format( "换得价值$%.2f的物品", got_cents / 100.0 );
+    }
+    if( !amt.empty() ) {
+        add_msg( "你与%s交易后：%s", np.get_name(), amt );
+        ai_mark_social_value_shown( np );
+    }
+}
+
+void note_trade_social( dialogue &d, int paid_cents )
+{
+    npc *who = d.actor( true )->get_npc();
+    if( who == nullptr ) {
+        who = d.actor( false )->get_npc();
+    }
+    if( who != nullptr ) {
+        ai_note_social( *who, ai_social_kind::trade, paid_cents );
+    }
+}
+
+std::string on_npc_say( const npc &who, std::string &spoken_line )
+{
+    std::string social_prefix;
+    const std::optional<ai_social_record> social = ai_take_social( who, 5 );
+    if( social ) {
+        social_prefix = who.get_name() +
+                        ( social->kind == ai_social_kind::trade ? "交易后" : "对话后" );
+        if( social->kind == ai_social_kind::trade && !social->value_shown ) {
+            if( social->paid_cents > 0 && social->got_cents > 0 ) {
+                spoken_line += string_format( "以价值$%.2f的物品换得价值$%.2f的物品",
+                                              social->paid_cents / 100.0,
+                                              social->got_cents / 100.0 );
+            } else if( social->paid_cents > 0 ) {
+                spoken_line += string_format( "付出了价值$%.2f的物品",
+                                              social->paid_cents / 100.0 );
+            } else if( social->got_cents > 0 ) {
+                spoken_line += string_format( "换得价值$%.2f的物品",
+                                              social->got_cents / 100.0 );
+            }
+            // 只在真正拼了金额短语时消费掉它；paid=got=0 的纯赠予无短语可消费。
+            if( social->paid_cents > 0 || social->got_cents > 0 ) {
+                ai_mark_social_value_shown( who );
+            }
+        }
+    }
+    return social_prefix;
+}
+
+} // namespace ai_hooks

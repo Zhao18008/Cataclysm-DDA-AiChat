@@ -12,7 +12,7 @@
 #include "activity_actor_definitions.h"
 #include "activity_handlers.h"
 #include "activity_type.h"
-#include "ai_context.h"
+#include "ai_hooks.h"
 #include "auto_pickup.h"
 #include "avatar.h"
 #include "basecamp.h"
@@ -1957,30 +1957,8 @@ void npc::say( const std::string &line, const sounds::sound_t spriority ) const
 
     // 近期社交标注：刚与该 NPC 对话/交易过（≤5 turn）时，台词引号内末尾追加金额，
     // 并让声音消息带上「你与{名}{对话后/交易后}」前缀（读表窥视不删）。
-    std::string social_prefix;
     std::string spoken_line = formatted_line;
-    const std::optional<ai_social_record> social = ai_take_social( *this, 5 );
-    if( social ) {
-        social_prefix = get_name() +
-                        ( social->kind == ai_social_kind::trade ? "交易后" : "对话后" );
-        if( social->kind == ai_social_kind::trade && !social->value_shown ) {
-            if( social->paid_cents > 0 && social->got_cents > 0 ) {
-                spoken_line += string_format( "以价值$%.2f的物品换得价值$%.2f的物品",
-                                              social->paid_cents / 100.0,
-                                              social->got_cents / 100.0 );
-            } else if( social->paid_cents > 0 ) {
-                spoken_line += string_format( "付出了价值$%.2f的物品",
-                                              social->paid_cents / 100.0 );
-            } else if( social->got_cents > 0 ) {
-                spoken_line += string_format( "换得价值$%.2f的物品",
-                                              social->got_cents / 100.0 );
-            }
-            // 只在真正拼了金额短语时消费掉它；paid=got=0 的纯赠予无短语可消费。
-            if( social->paid_cents > 0 || social->got_cents > 0 ) {
-                ai_mark_social_value_shown( *this );
-            }
-        }
-    }
+    std::string social_prefix = ai_hooks::on_npc_say( *this, spoken_line );
 
     std::string sound = string_format( _( "%1$s saying \"%2$s\"" ), get_name(), spoken_line );
 

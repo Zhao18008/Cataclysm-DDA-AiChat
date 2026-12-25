@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "activity_type.h"
+#include "ai_cfg.h"
 #include "ai_proactive.h"
+#include "ai_util.h"
 #include "basecamp.h"
 #include "bodypart.h"
 #include "cached_options.h"
@@ -69,8 +71,7 @@
 
 // overmap.cpp 导出：overmap_special 的注册表定义在那边匿名 namespace 里，外部链接不到。
 std::vector<overmap_special> get_all_overmap_specials();
-// npctalk.cpp 导出：AI 调试日志路径（穿着未归类告警写这里）
-const std::string &ai_chat_log_path();
+// AI 调试日志路径（穿着未归类告警写这里）：声明见 ai_util.h
 
 // 近期社交互动状态表：npctalk.cpp 埋点写入，npc.cpp::say() 窥视读取。
 std::map<int, ai_social_record> g_ai_social_log;
@@ -3128,7 +3129,7 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
     // 玩家消息日志（按 ~ 可见的历史），反映"刚才发生了什么"，供 NPC 当旁观情报
     {
         const std::vector<Messages::recent_message> recent =
-            Messages::recent_messages_ex( static_cast<size_t>( get_option<int>( "AI近期见闻条数" ) ) );
+            Messages::recent_messages_ex( static_cast<size_t>( ai_cfg::get_int( ai_cfg::OPT_RECENT_MESSAGES ) ) );
         const std::vector<ai_cleaned_message> cleaned =
             ai_clean_recent_messages( recent, player.get_name(), who.get_name() );
         std::vector<std::string> rumor_lines;
@@ -3546,7 +3547,7 @@ std::string lookup_eaten_details( const std::string &input, Character &c, const 
     std::map<std::string, std::size_t> seen;   // 去重键 -> 条目下标；同种再吃只把时刻更新为最新
 
     const std::vector<Messages::recent_message> recent =
-        Messages::recent_messages_ex( static_cast<size_t>( get_option<int>( "AI近期见闻条数" ) ) );
+        Messages::recent_messages_ex( static_cast<size_t>( ai_cfg::get_int( ai_cfg::OPT_RECENT_MESSAGES ) ) );
     for( const Messages::recent_message &m : recent ) {
         const std::string raw = remove_color_tags( m.text );
         // 消息是玩家视角：玩家本人是「你」，NPC 用自己的名字
@@ -5638,11 +5639,9 @@ std::string lookup_worn_details( const std::string &input, Character &c, const s
 // ===== 时间段游戏消息采样与过程总结日志（Batch 2B） =====
 // 本段只负责「采样 + 外置文件读写」，不发起任何 LLM 请求、不接对话菜单（Batch 2C 接入）。
 
-// npctalk.cpp 导出：记忆/摘要文件的路径构造与日志。
+// 记忆/摘要文件的路径构造与日志由 ai_memory.cpp 提供（声明见 ai_util.h）。
 // 复用 ai_memory_file 保证文件名清洗（Windows 非法字符替换）与同名冲突「_<NPC ID>」规则
 // 与 ai_memory/<NPC>.txt、<NPC>_summary.txt 完全一致，不另维护第二套规则。
-std::filesystem::path ai_memory_file( npc &who );
-void ai_memory_log( const std::string &msg );
 
 // 过程总结日志路径：与 npctalk.cpp 的 ai_summary_file 同规则（同目录 + 同 stem 加后缀）
 static std::filesystem::path ai_journal_path( npc &who )

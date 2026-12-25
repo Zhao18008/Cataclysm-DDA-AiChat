@@ -1,4 +1,5 @@
 #include "ai_proactive.h"
+#include "ai_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "activity_type.h"
+#include "ai_cfg.h"
 #include "ai_context.h"
 #include "avatar.h"
 #include "calendar.h"
@@ -39,13 +41,12 @@
 #include "network.h"
 #include "npc.h"
 #include "npc_class.h"
-#include "npctalk.h"
 #include "options.h"
 #include "output.h"
 #include "overmap.h"
 #include "overmapbuffer.h"
 #include "player_activity.h"
-#include "sdltiles.h"
+#include "ai_portrait.h"
 #include "skill.h"
 #include "string_formatter.h"
 #include "translations.h"
@@ -53,35 +54,11 @@
 #include "units.h"
 #include "weather.h"
 
-// ===== 选项名常量（与 options.cpp add_options_ai 注册名严格一致）=====
 namespace
 {
 
-const char *const OPT_ENABLE = "启用 AI 主动发言";
-const char *const OPT_TRIGGER_WAKE = "主动触发：刚睡醒";
-const char *const OPT_TRIGGER_INJURY = "主动触发：明显受伤";
-const char *const OPT_TRIGGER_THREAT = "主动触发：发现强敌";
-const char *const OPT_TRIGGER_WEATHER = "主动触发：天候/昼夜突变";
-const char *const OPT_TRIGGER_ACTIVITY = "主动触发：长活动完成";
-const char *const OPT_TRIGGER_UNRESOLVED = "主动触发：待办话题闲聊";
-const char *const OPT_UNRESOLVED_SILENT = "待办话题最小静默（游戏分钟）";
-const char *const OPT_UNRESOLVED_REPEAT = "同一待办话题重提冷却（游戏小时）";
-const char *const OPT_CD_NORMAL = "主动发言普通事件冷却（分钟）";
-const char *const OPT_CD_URGENT = "主动发言紧急事件冷却（分钟）";
-const char *const OPT_MIN_INTERVAL = "主动发言全局最小间隔（秒）";
-const char *const OPT_COMBAT_LIMIT = "主动发言战斗中每场上限";
-const char *const OPT_API_URL = "主动发言API地址";
-const char *const OPT_API_KEY = "主动发言密钥";
-const char *const OPT_MODEL = "主动发言模型名称";
-const char *const OPT_TEMPERATURE = "主动发言温度";
-const char *const OPT_THINKING = "主动发言思考模式";
-const char *const OPT_THINKING_EFFORT = "主动发言思考强度";
-const char *const OPT_MAX_TOKENS = "主动发言最大Token";
-const char *const OPT_TOAST_MODE = "主动发言展示方式";
-const char *const OPT_TOAST_CORNER = "提示条位置";
-const char *const OPT_TOAST_PORTRAIT = "提示条显示立绘";
-const char *const OPT_TOAST_DURATION = "提示条显示时长";
-const char *const OPT_TOAST_SIZE = "提示条尺寸";
+// 选项 key 常量统一由 ai_cfg 提供（见 ai_cfg.h）
+using namespace ai_cfg;
 
 const efftype_id effect_sleep( "sleep" );
 
@@ -226,22 +203,22 @@ std::string proactive_now_string()
 bool trigger_enabled( const std::string &kind )
 {
     if( kind == "wake_up" ) {
-        return get_option<bool>( OPT_TRIGGER_WAKE );
+        return ai_cfg::get_bool( ai_cfg::OPT_TRIGGER_WAKE );
     }
     if( kind == "injury" ) {
-        return get_option<bool>( OPT_TRIGGER_INJURY );
+        return ai_cfg::get_bool( ai_cfg::OPT_TRIGGER_INJURY );
     }
     if( kind == "threat" ) {
-        return get_option<bool>( OPT_TRIGGER_THREAT );
+        return ai_cfg::get_bool( ai_cfg::OPT_TRIGGER_THREAT );
     }
     if( kind == "weather" ) {
-        return get_option<bool>( OPT_TRIGGER_WEATHER );
+        return ai_cfg::get_bool( ai_cfg::OPT_TRIGGER_WEATHER );
     }
     if( kind == "activity_done" ) {
-        return get_option<bool>( OPT_TRIGGER_ACTIVITY );
+        return ai_cfg::get_bool( ai_cfg::OPT_TRIGGER_ACTIVITY );
     }
     if( kind == "unresolved_topic" ) {
-        return get_option<bool>( OPT_TRIGGER_UNRESOLVED );
+        return ai_cfg::get_bool( ai_cfg::OPT_TRIGGER_UNRESOLVED );
     }
     return false;
 }
@@ -271,7 +248,7 @@ class ai_proactive_subscriber : public event_subscriber
 {
     public:
         void notify( const cata::event &e ) override {
-            if( g == nullptr || !get_option<bool>( OPT_ENABLE ) ) {
+            if( g == nullptr || !ai_cfg::get_bool( ai_cfg::OPT_PROACTIVE_ENABLE ) ) {
                 return;
             }
             switch( e.type() ) {
@@ -711,17 +688,17 @@ npc *pick_npc()
 // 构造主动发言请求配置：独立配置留空回退通用；no_fallback 防止思考强度回落通用选项
 bool proactive_config( network::RequestConfig &cfg )
 {
-    std::string url = get_option<std::string>( OPT_API_URL );
-    std::string key = get_option<std::string>( OPT_API_KEY );
-    std::string model = get_option<std::string>( OPT_MODEL );
+    std::string url = ai_cfg::get_string( ai_cfg::OPT_PROACTIVE_API_URL );
+    std::string key = ai_cfg::get_string( ai_cfg::OPT_PROACTIVE_API_KEY );
+    std::string model = ai_cfg::get_string( ai_cfg::OPT_PROACTIVE_MODEL );
     if( url.empty() ) {
-        url = get_option<std::string>( "API地址" );
+        url = ai_cfg::get_string( ai_cfg::OPT_API_URL );
     }
     if( key.empty() ) {
-        key = get_option<std::string>( "密钥" );
+        key = ai_cfg::get_string( ai_cfg::OPT_API_KEY );
     }
     if( model.empty() ) {
-        model = get_option<std::string>( "文本模型名称" );
+        model = ai_cfg::get_string( ai_cfg::OPT_TEXT_MODEL );
     }
     if( url.empty() || model.empty() ) {
         return false;
@@ -731,11 +708,11 @@ bool proactive_config( network::RequestConfig &cfg )
     cfg.base_url = url;
     cfg.api_key = key;
     cfg.model = model;
-    cfg.temperature = get_option<float>( OPT_TEMPERATURE );
+    cfg.temperature = ai_cfg::get_float( ai_cfg::OPT_PROACTIVE_TEMPERATURE );
     cfg.no_fallback = true;
-    ai_apply_thinking_mode( cfg, get_option<int>( OPT_THINKING ),
-                            get_option<int>( OPT_THINKING_EFFORT ) );
-    const int mt = get_option<int>( OPT_MAX_TOKENS );
+    ai_apply_thinking_mode( cfg, ai_cfg::get_int( ai_cfg::OPT_PROACTIVE_THINKING ),
+                            ai_cfg::get_int( ai_cfg::OPT_PROACTIVE_EFFORT ) );
+    const int mt = ai_cfg::get_int( ai_cfg::OPT_PROACTIVE_MAX_TOKENS );
     cfg.max_tokens = mt > 0 ? mt : -1;
     cfg.timeout_ms = 60000;
     return true;
@@ -757,7 +734,7 @@ const std::string &default_proactive_prompt_text()
 static std::string proactive_expression_prompt_section( const npc &who )
 {
 #if defined( TILES )
-    if( get_option<int>( "对话立绘驱动模式" ) != 1 ) {
+    if( ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE ) != 1 ) {
         return std::string();
     }
     const std::string portrait_key = who.portrait_id.empty()
@@ -877,7 +854,7 @@ bool has_recent_eat_drink( int within_turns )
 {
     const int now_turn = to_turn<int>( calendar::turn );
     const std::vector<Messages::recent_message> recent =
-        Messages::recent_messages_ex( static_cast<size_t>( get_option<int>( "AI近期见闻条数" ) ) );
+        Messages::recent_messages_ex( static_cast<size_t>( ai_cfg::get_int( ai_cfg::OPT_RECENT_MESSAGES ) ) );
     for( const Messages::recent_message &m : recent ) {
         if( now_turn - m.turn > within_turns ) {
             continue;
@@ -1210,13 +1187,13 @@ bool start_proactive( const pending_trigger &trig )
     // 双冷却：紧急/普通各算各的（按 NPC 记）
     cooldown_state &cd = g_cooldowns[npc_id];
     if( trig.urgent ) {
-        const int cd_min = std::max( 0, get_option<int>( OPT_CD_URGENT ) );
+        const int cd_min = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_CD_URGENT ) );
         const int cd_turns = to_turns<int>( time_duration::from_minutes( cd_min ) );
         if( now_turn - cd.last_urgent_turn < cd_turns ) {
             return false;
         }
     } else {
-        const int cd_min = std::max( 0, get_option<int>( OPT_CD_NORMAL ) );
+        const int cd_min = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_CD_NORMAL ) );
         const int cd_turns = to_turns<int>( time_duration::from_minutes( cd_min ) );
         if( now_turn - cd.last_normal_turn < cd_turns ) {
             return false;
@@ -1264,7 +1241,7 @@ bool start_proactive( const pending_trigger &trig )
         block += "[API] " + cfg.base_url + " | [model] " + cfg.model + "\n";
         // 明确本轮实际发出的思考字段：mode=3 时 thinking.type 为「未发送」，enable_thinking 为 false
         {
-            const int mode = get_option<int>( OPT_THINKING );
+            const int mode = ai_cfg::get_int( ai_cfg::OPT_PROACTIVE_THINKING );
             const char *think_type = cfg.disable_thinking ? "disabled" :
                                      ( cfg.enable_thinking ? "enabled" : "未发送" );
             const char *enable_think = cfg.enable_thinking_param == 0 ? "false" :
@@ -1314,7 +1291,7 @@ bool start_proactive( const pending_trigger &trig )
 // 紧急冷却是否可用：用于判断威胁抢占是否会浪费这次发射机会
 bool urgent_cooldown_ready( int npc_id )
 {
-    const int cd_min = std::max( 0, get_option<int>( OPT_CD_URGENT ) );
+    const int cd_min = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_CD_URGENT ) );
     const int cd_turns = to_turns<int>( time_duration::from_minutes( cd_min ) );
     const auto it = g_cooldowns.find( npc_id );
     const int last = it == g_cooldowns.end() ? -1000000 : it->second.last_urgent_turn;
@@ -1332,7 +1309,7 @@ void maybe_push_unresolved_topic()
         return;
     }
     const int now_turn = to_turn<int>( calendar::turn );
-    const int silent_min = std::max( 0, get_option<int>( OPT_UNRESOLVED_SILENT ) );
+    const int silent_min = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_UNRESOLVED_SILENT ) );
     const int silent_turns = to_turns<int>( time_duration::from_minutes( silent_min ) );
     // ai_last_scene_turn 由正式对话推进，主动发言的快照传 false 不会动它
     if( who->ai_last_scene_turn >= 0 && now_turn - who->ai_last_scene_turn < silent_turns ) {
@@ -1342,7 +1319,7 @@ void maybe_push_unresolved_topic()
     if( topics.empty() ) {
         return;
     }
-    const int repeat_hours = std::max( 0, get_option<int>( OPT_UNRESOLVED_REPEAT ) );
+    const int repeat_hours = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_UNRESOLVED_REPEAT ) );
     const int repeat_turns = to_turns<int>( time_duration::from_hours( repeat_hours ) );
     for( size_t i = 0; i < topics.size(); ++i ) {
         const size_t idx = ( g_topic_cursor + i ) % topics.size();
@@ -1366,7 +1343,7 @@ void maybe_push_unresolved_topic()
 void ai_proactive_on_turn()
 {
     // O(1) 早退：总开关关闭
-    if( !get_option<bool>( OPT_ENABLE ) ) {
+    if( !ai_cfg::get_bool( ai_cfg::OPT_PROACTIVE_ENABLE ) ) {
         return;
     }
     ensure_subscribed();
@@ -1379,7 +1356,7 @@ void ai_proactive_on_turn()
         return;
     }
     // 全局现实时间防抖
-    const int min_interval = std::max( 0, get_option<int>( OPT_MIN_INTERVAL ) );
+    const int min_interval = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_MIN_INTERVAL ) );
     if( std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - g_last_send_real ).count() < min_interval ) {
         return;
@@ -1397,7 +1374,7 @@ void ai_proactive_on_turn()
 
     // 战斗中每场上限（0 = 完全静默）
     if( g_in_combat ) {
-        const int limit = get_option<int>( OPT_COMBAT_LIMIT );
+        const int limit = ai_cfg::get_int( ai_cfg::OPT_COMBAT_LIMIT );
         if( limit <= 0 || g_combat_speech_count >= limit ) {
             return;
         }
@@ -1542,7 +1519,7 @@ void ai_proactive_poll()
         // 1) 瞬态缓冲（最多 3 条，不写 ai_chat_history / ai_memory）
         remember_line( task.npc_id.get_value(), task.trigger_kind, reply );
         // 2) 展示方式分流：0 仅消息栏 / 1 仅提示条（非 TILES 自动回退消息栏）/ 2 提示条 + 消息栏留底
-        const int toast_mode = std::clamp( get_option<int>( OPT_TOAST_MODE ), 0, 2 );
+        const int toast_mode = std::clamp( ai_cfg::get_int( ai_cfg::OPT_TOAST_MODE ), 0, 2 );
         bool emit_toast = false;
 #if defined( TILES )
         if( toast_mode == 1 || toast_mode == 2 ) {
@@ -1553,10 +1530,10 @@ void ai_proactive_poll()
             g_toast.expression_slot = expression_slot;
             g_toast.expression_label = expression_label;
             g_toast.text = reply;
-            g_toast.corner = std::clamp( get_option<int>( OPT_TOAST_CORNER ), 0, 3 );
-            g_toast.show_portrait = get_option<bool>( OPT_TOAST_PORTRAIT );
-            g_toast.size_mode = std::clamp( get_option<int>( OPT_TOAST_SIZE ), 0, 2 );
-            const int duration_s = std::clamp( get_option<int>( OPT_TOAST_DURATION ), 3, 30 );
+            g_toast.corner = std::clamp( ai_cfg::get_int( ai_cfg::OPT_TOAST_CORNER ), 0, 3 );
+            g_toast.show_portrait = ai_cfg::get_bool( ai_cfg::OPT_TOAST_PORTRAIT );
+            g_toast.size_mode = std::clamp( ai_cfg::get_int( ai_cfg::OPT_TOAST_SIZE ), 0, 2 );
+            const int duration_s = std::clamp( ai_cfg::get_int( ai_cfg::OPT_TOAST_DURATION ), 3, 30 );
             g_toast.duration_ms = duration_s * 1000;
             g_toast.fade_ms = std::min( 800, g_toast.duration_ms / 3 );
             g_toast.start_ms = proactive_now_ms();

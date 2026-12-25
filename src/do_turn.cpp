@@ -19,6 +19,7 @@
 
 #include "action.h"
 #include "activity_type.h"
+#include "ai_hooks.h"
 #include "avatar.h"
 #include "bionics.h"
 #include "cached_options.h"
@@ -51,7 +52,6 @@
 #include "monster.h"
 #include "mtype.h"
 #include "music.h"
-#include "network.h"
 #include "npc.h"
 #include "options.h"
 #include "output.h"
@@ -452,19 +452,12 @@ void overmap_npc_move()
 } // namespace
 
 // MAIN GAME LOOP
-// 后台任务轮询（npctalk.cpp / ai_proactive.cpp 定义）：主循环驱动后台压缩与主动发言请求
-void ai_poll_background_tasks();
-void ai_proactive_poll();
-void ai_proactive_on_turn();
 
 // Returns true if game is over (death, saved, quit, etc)
 bool do_turn()
 {
     // 后台请求驱动：玩家跑图/睡觉/制作等每回合都会经过这里；无活跃请求时零开销返回
-    network::pump_background();
-    ai_poll_background_tasks();
-    ai_proactive_poll();
-    ai_proactive_on_turn();
+    ai_hooks::pump_background( true );
 
     if( g->is_game_over() ) {
         return turn_handler::cleanup_at_end();
