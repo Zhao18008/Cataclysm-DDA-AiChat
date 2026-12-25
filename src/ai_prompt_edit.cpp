@@ -36,17 +36,17 @@ static std::pair<point, point> ai_prompt_window_position()
 }
 
 void talk_function::edit_ai_prompt(npc& n) {
-    if (n.ai_prompt.empty()) {
+    if (n.ai.ai_prompt.empty()) {
         // 按照优先级初始化 ai_prompt
-        if (!n.ai_prompt_from_npc_json.empty()) {
-            n.ai_prompt = n.ai_prompt_from_npc_json;
-        } else if (!n.ai_prompt_from_class_json.empty()) {
-            n.ai_prompt = n.ai_prompt_from_class_json;
+        if (!n.ai.ai_prompt_from_npc_json.empty()) {
+            n.ai.ai_prompt = n.ai.ai_prompt_from_npc_json;
+        } else if (!n.ai.ai_prompt_from_class_json.empty()) {
+            n.ai.ai_prompt = n.ai.ai_prompt_from_class_json;
         } else {
-            n.ai_prompt = basic_prompt;
+            n.ai.ai_prompt = basic_prompt;
         }
     }
-    std::string old_text = n.ai_prompt;
+    std::string old_text = n.ai.ai_prompt;
     std::string new_text = old_text;
     while (true) {
         catacurses::window w_editor_border;
@@ -96,7 +96,7 @@ void talk_function::edit_ai_prompt(npc& n) {
             menu.query();
 
             if (menu.ret == 1) {
-                n.ai_prompt = new_text;
+                n.ai.ai_prompt = new_text;
                 return;
             }
             else if (menu.ret == 2) {
@@ -104,10 +104,10 @@ void talk_function::edit_ai_prompt(npc& n) {
             }
             else if (menu.ret == 3) {
                 // 按照优先级重置为默认值
-                if (!n.ai_prompt_from_npc_json.empty()) {
-                    new_text = n.ai_prompt_from_npc_json;
-                } else if (!n.ai_prompt_from_class_json.empty()) {
-                    new_text = n.ai_prompt_from_class_json;
+                if (!n.ai.ai_prompt_from_npc_json.empty()) {
+                    new_text = n.ai.ai_prompt_from_npc_json;
+                } else if (!n.ai.ai_prompt_from_class_json.empty()) {
+                    new_text = n.ai.ai_prompt_from_class_json;
                 } else {
                     new_text = basic_prompt;
                 }
@@ -252,7 +252,7 @@ void talk_function::edit_ai_prompt(npc& n) {
 }
 
 void talk_function::edit_free_chat_prompt(npc& n) {
-    std::string old_text = n.ai_free_chat_prompt;
+    std::string old_text = n.ai.ai_free_chat_prompt;
     std::string new_text = old_text;
     while (true) {
         catacurses::window w_editor_border;
@@ -298,11 +298,11 @@ void talk_function::edit_free_chat_prompt(npc& n) {
             menu.query();
 
             if (menu.ret == 1) {
-                n.ai_free_chat_prompt = new_text;
+                n.ai.ai_free_chat_prompt = new_text;
                 return;
             }
             else if (menu.ret == 3) {
-                n.ai_free_chat_prompt = "";
+                n.ai.ai_free_chat_prompt = "";
                 return;
             }
             return;
@@ -312,7 +312,7 @@ void talk_function::edit_free_chat_prompt(npc& n) {
 }
 
 void talk_function::edit_proactive_prompt(npc& n) {
-    std::string old_text = n.ai_proactive_prompt;
+    std::string old_text = n.ai.ai_proactive_prompt;
     // 空则用内置默认规则作初值，玩家可直接看到并修改默认规则
     std::string new_text = old_text.empty() ? ai_default_proactive_prompt() : old_text;
     while (true) {
@@ -359,11 +359,11 @@ void talk_function::edit_proactive_prompt(npc& n) {
             menu.query();
 
             if (menu.ret == 1) {
-                n.ai_proactive_prompt = new_text;
+                n.ai.ai_proactive_prompt = new_text;
                 return;
             }
             else if (menu.ret == 3) {
-                n.ai_proactive_prompt = "";
+                n.ai.ai_proactive_prompt = "";
                 return;
             }
             return;
@@ -373,19 +373,19 @@ void talk_function::edit_proactive_prompt(npc& n) {
 }
 
 void talk_function::edit_ai_prompt_for_image(npc& n) {
-    if (n.ai_prompt_for_image.empty()) {
+    if (n.ai.ai_prompt_for_image.empty()) {
         // 按照优先级初始化 ai_prompt_for_image
-        if (!n.ai_prompt_for_image_from_npc_json.empty()) {
-            n.ai_prompt_for_image = n.ai_prompt_for_image_from_npc_json;
+        if (!n.ai.ai_prompt_for_image_from_npc_json.empty()) {
+            n.ai.ai_prompt_for_image = n.ai.ai_prompt_for_image_from_npc_json;
         }
-        else if (!n.ai_prompt_for_image_from_class_json.empty()) {
-            n.ai_prompt_for_image = n.ai_prompt_for_image_from_class_json;
+        else if (!n.ai.ai_prompt_for_image_from_class_json.empty()) {
+            n.ai.ai_prompt_for_image = n.ai.ai_prompt_for_image_from_class_json;
         }
         else {
-            n.ai_prompt_for_image = basic_prompt_for_image;
+            n.ai.ai_prompt_for_image = basic_prompt_for_image;
         }
     }
-    std::string old_text = n.ai_prompt_for_image;
+    std::string old_text = n.ai.ai_prompt_for_image;
     std::string new_text = old_text;
     while (true) {
         catacurses::window w_editor_border;
@@ -435,7 +435,7 @@ void talk_function::edit_ai_prompt_for_image(npc& n) {
             menu.query();
 
             if (menu.ret == 1) {
-                n.ai_prompt_for_image = new_text;
+                n.ai.ai_prompt_for_image = new_text;
                 return;
             }
             else if (menu.ret == 2) {
@@ -443,11 +443,11 @@ void talk_function::edit_ai_prompt_for_image(npc& n) {
             }
             else if (menu.ret == 3) {
                 // 按照优先级重置为默认值
-                if (!n.ai_prompt_for_image_from_npc_json.empty()) {
-                    new_text = n.ai_prompt_for_image_from_npc_json;
+                if (!n.ai.ai_prompt_for_image_from_npc_json.empty()) {
+                    new_text = n.ai.ai_prompt_for_image_from_npc_json;
                 }
-                else if (!n.ai_prompt_for_image_from_class_json.empty()) {
-                    new_text = n.ai_prompt_for_image_from_class_json;
+                else if (!n.ai.ai_prompt_for_image_from_class_json.empty()) {
+                    new_text = n.ai.ai_prompt_for_image_from_class_json;
                 }
                 else {
                     new_text = basic_prompt_for_image;

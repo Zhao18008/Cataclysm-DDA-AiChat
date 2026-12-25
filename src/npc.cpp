@@ -471,17 +471,17 @@ void npc_template::load( const JsonObject &jsobj, std::string_view src )
     }
 
     if( jsobj.has_string( "ai_prompt" ) ) {
-        guy.ai_prompt_from_npc_json = jsobj.get_string( "ai_prompt" );
+        guy.ai.ai_prompt_from_npc_json = jsobj.get_string( "ai_prompt" );
     }
     if( jsobj.has_string( "ai_prompt_for_image" ) ) {
-        guy.ai_prompt_for_image_from_npc_json = jsobj.get_string( "ai_prompt_for_image" );
+        guy.ai.ai_prompt_for_image_from_npc_json = jsobj.get_string( "ai_prompt_for_image" );
     }
     if( jsobj.has_string( "portrait" ) ) {
-        guy.portrait_id = jsobj.get_string( "portrait" );
+        guy.ai.portrait_id = jsobj.get_string( "portrait" );
     }
     // 多表情锁定槽：模板可预设，未指定时保持初始化值 -1（自动）
     if( jsobj.has_int( "portrait_slot" ) ) {
-        guy.portrait_slot = jsobj.get_int( "portrait_slot" );
+        guy.ai.portrait_slot = jsobj.get_int( "portrait_slot" );
     }
 
     npc_templates.emplace( guy.idz, std::move( tem ) );
@@ -582,29 +582,29 @@ void npc::load_npc_template( const string_id<npc_template> &ident )
     death_eocs = tguy.death_eocs;
 
     // 从模板复制 ai_prompt_from_npc_json
-    ai_prompt_from_npc_json = tguy.ai_prompt_from_npc_json;
-    ai_prompt_for_image_from_npc_json = tguy.ai_prompt_for_image_from_npc_json;
-    portrait_id = tguy.portrait_id;
-    portrait_slot = tguy.portrait_slot;
+    ai.ai_prompt_from_npc_json = tguy.ai.ai_prompt_from_npc_json;
+    ai.ai_prompt_for_image_from_npc_json = tguy.ai.ai_prompt_for_image_from_npc_json;
+    ai.portrait_id = tguy.ai.portrait_id;
+    ai.portrait_slot = tguy.ai.portrait_slot;
 
     // 从 npc_class 读取 ai_prompt
     if( myclass.is_valid() ) {
         const npc_class &nc = myclass.obj();
-        ai_prompt_from_class_json = nc.get_ai_prompt();
-        ai_prompt_for_image_from_class_json = nc.get_ai_prompt_for_image();
+        ai.ai_prompt_from_class_json = nc.get_ai_prompt();
+        ai.ai_prompt_for_image_from_class_json = nc.get_ai_prompt_for_image();
     }
 
     // 按照优先级初始化 ai_prompt：npc json > npc_class json > 留空（后续会用 basic_prompt）
-    if( !ai_prompt_from_npc_json.empty() ) {
-        ai_prompt = ai_prompt_from_npc_json;
-    } else if( !ai_prompt_from_class_json.empty() ) {
-        ai_prompt = ai_prompt_from_class_json;
+    if( !ai.ai_prompt_from_npc_json.empty() ) {
+        ai.ai_prompt = ai.ai_prompt_from_npc_json;
+    } else if( !ai.ai_prompt_from_class_json.empty() ) {
+        ai.ai_prompt = ai.ai_prompt_from_class_json;
     }
 
-    if( !ai_prompt_for_image_from_npc_json.empty() ) {
-        ai_prompt_for_image = ai_prompt_for_image_from_npc_json;
-    } else if( !ai_prompt_for_image_from_class_json.empty() ) {
-        ai_prompt_for_image = ai_prompt_for_image_from_class_json;
+    if( !ai.ai_prompt_for_image_from_npc_json.empty() ) {
+        ai.ai_prompt_for_image = ai.ai_prompt_for_image_from_npc_json;
+    } else if( !ai.ai_prompt_for_image_from_class_json.empty() ) {
+        ai.ai_prompt_for_image = ai.ai_prompt_for_image_from_class_json;
     }
 }
 

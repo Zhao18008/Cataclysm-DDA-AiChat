@@ -40,7 +40,6 @@
 #include "addiction.h"
 #include "assign.h"
 #include "auto_pickup.h"
-#include "ai_util.h"
 #include "avatar.h"
 #include "basecamp.h"
 #include "bionics.h"
@@ -2257,53 +2256,7 @@ void npc::load( const JsonObject &data )
 
     data.read( "op_of_u", op_of_u );
     data.read( "chatbin", chatbin );
-    // AI 对话相关字段（移植自 Breeze）
-    data.read( "portrait_id", portrait_id );
-    // 老存档缺该字段时 data.read 返回 false，portrait_slot 保持初始化值 -1
-    data.read( "portrait_slot", portrait_slot );
-    data.read( "ai_prompt", ai_prompt );
-    data.read( "ai_free_chat_prompt", ai_free_chat_prompt );
-    data.read( "ai_proactive_prompt", ai_proactive_prompt );
-    data.read( "ai_chat_history", ai_chat_history );
-    data.read( "ai_chat_slots", ai_chat_slots );
-    {
-        std::uint64_t cursor_u = static_cast<std::uint64_t>( ai_chat_cursor );
-        data.read( "ai_chat_cursor", cursor_u );
-        ai_chat_cursor = static_cast<std::size_t>( cursor_u );
-    }
-    data.read( "ai_last_pain", ai_last_pain );
-    data.read( "ai_last_hp", ai_last_hp );
-    data.read( "ai_last_wounded_parts", ai_last_wounded_parts );
-    data.read( "ai_last_weather", ai_last_weather );
-    data.read( "ai_last_temp", ai_last_temp );
-    data.read( "ai_last_region", ai_last_region );
-    data.read( "ai_last_town", ai_last_town );
-    data.read( "ai_last_worn", ai_last_worn );
-    data.read( "ai_last_player_worn", ai_last_player_worn );
-    data.read( "ai_last_player_pain", ai_last_player_pain );
-    data.read( "ai_last_player_hp", ai_last_player_hp );
-    data.read( "ai_last_player_wounded_parts", ai_last_player_wounded_parts );
-    data.read( "ai_last_talk_turn", ai_last_talk_turn );
-    data.read( "ai_last_scene_turn", ai_last_scene_turn );
-    // 调试标识：读档时若有 NPC 恢复了对话历史，写入 AI 日志，便于确认跨存档持久化生效
-    if( !ai_chat_history.empty() ) {
-        std::ofstream log( ai_chat_log_path(), std::ios::app );
-        if( log.is_open() ) {
-            const std::time_t now_tt = std::time( nullptr );
-            std::tm now_tm{};
-            localtime_s( &now_tm, &now_tt );
-            char now_buf[32];
-            std::strftime( now_buf, sizeof( now_buf ), "%Y-%m-%d %H:%M:%S", &now_tm );
-            log << "[读档] " << now_buf << " " << get_name()
-                << " 恢复对话历史 " << ai_chat_history.size() << " 条\n";
-        }
-    }
-    data.read( "ai_prompt_for_image", ai_prompt_for_image );
-    data.read( "BUILT_ai_prompt_for_image", BUILT_ai_prompt_for_image );
-    data.read( "ai_prompt_from_npc_json", ai_prompt_from_npc_json );
-    data.read( "ai_prompt_for_image_from_npc_json", ai_prompt_for_image_from_npc_json );
-    data.read( "ai_prompt_from_class_json", ai_prompt_from_class_json );
-    data.read( "ai_prompt_for_image_from_class_json", ai_prompt_for_image_from_class_json );
+    ai.deserialize( data );
     if( !data.read( "rules", rules ) ) {
         data.read( "misc_rules", rules );
         data.read( "combat_rules", rules );
@@ -2373,38 +2326,7 @@ void npc::store( JsonOut &json ) const
     json.member( "previous_attitude", static_cast<int>( previous_attitude ) );
     json.member( "op_of_u", op_of_u );
     json.member( "chatbin", chatbin );
-    json.member( "portrait_id", portrait_id );
-    json.member( "portrait_slot", portrait_slot );
-    json.member( "ai_prompt", ai_prompt );
-    json.member( "ai_free_chat_prompt", ai_free_chat_prompt );
-    json.member( "ai_proactive_prompt", ai_proactive_prompt );
-    json.member( "ai_prompt_for_image", ai_prompt_for_image );
-    json.member( "BUILT_ai_prompt_for_image", BUILT_ai_prompt_for_image );
-    json.member( "ai_prompt_from_npc_json", ai_prompt_from_npc_json );
-    json.member( "ai_prompt_for_image_from_npc_json", ai_prompt_for_image_from_npc_json );
-    json.member( "ai_prompt_from_class_json", ai_prompt_from_class_json );
-    json.member( "ai_prompt_for_image_from_class_json", ai_prompt_for_image_from_class_json );
-    if( !ai_chat_history.empty() ) {
-        json.member( "ai_chat_history", ai_chat_history ); // 自由对话历史
-    }
-    if( !ai_chat_slots.empty() ) {
-        json.member( "ai_chat_slots", ai_chat_slots );
-    }
-    json.member( "ai_chat_cursor", static_cast<std::uint64_t>( ai_chat_cursor ) );
-    json.member( "ai_last_pain", ai_last_pain );
-    json.member( "ai_last_hp", ai_last_hp );
-    json.member( "ai_last_wounded_parts", ai_last_wounded_parts );
-    json.member( "ai_last_weather", ai_last_weather );
-    json.member( "ai_last_temp", ai_last_temp );
-    json.member( "ai_last_region", ai_last_region );
-    json.member( "ai_last_town", ai_last_town );
-    json.member( "ai_last_worn", ai_last_worn );
-    json.member( "ai_last_player_worn", ai_last_player_worn );
-    json.member( "ai_last_player_pain", ai_last_player_pain );
-    json.member( "ai_last_player_hp", ai_last_player_hp );
-    json.member( "ai_last_player_wounded_parts", ai_last_player_wounded_parts );
-    json.member( "ai_last_talk_turn", ai_last_talk_turn );
-    json.member( "ai_last_scene_turn", ai_last_scene_turn );
+    ai.serialize( json );
     json.member( "rules", rules );
 
     if( !real_weapon.is_null() ) {

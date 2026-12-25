@@ -455,7 +455,7 @@ std::string npc_state_to_string( npc &who )
                           get_player_character().get_name(), rel, aff );
     // 有自定义自由对话提示词（ai_free_chat_prompt）时，人物性格以玩家写的提示词为准，
     // 不再注入引擎性格数值，避免与提示词设定冲突或稀释其效果。
-    if( who.ai_free_chat_prompt.empty() ) {
+    if( who.ai.ai_free_chat_prompt.empty() ) {
         // 性格值标称范围 -10~10，但高血量/属性类模组会让它越界（实测出现勇敢 127），
         // 直接输出会让模型把越界值当真实性格强度，故截断到标称范围。
         // personality 成员是 int8_t，与字面量 -10/10 混用会让 std::clamp 模板推导歧义，故显式指定 <int>
@@ -1295,7 +1295,7 @@ speech_timing ai_last_speech( const npc &who )
                         hour_of_day<int>( calendar::turn ) * 60 +
                         minute_of_hour<int>( calendar::turn );
 
-    const std::vector<std::pair<std::string, std::string>> &hist = who.ai_chat_history;
+    const std::vector<std::pair<std::string, std::string>> &hist = who.ai.ai_chat_history;
     for( auto it = hist.rbegin(); it != hist.rend(); ++it ) {
         const std::string &s = it->second;
         if( s.rfind( "[第", 0 ) != 0 ) {
@@ -2231,7 +2231,7 @@ std::string ai_recent_prev_user_input( const npc &who, int max_minutes )
                         hour_of_day<int>( calendar::turn ) * 60 +
                         minute_of_hour<int>( calendar::turn );
 
-    const std::vector<std::pair<std::string, std::string>> &hist = who.ai_chat_history;
+    const std::vector<std::pair<std::string, std::string>> &hist = who.ai.ai_chat_history;
     for( auto it = hist.rbegin(); it != hist.rend(); ++it ) {
         if( it->first != "user" ) {
             continue;
@@ -2803,19 +2803,19 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
 {
     Character &player = get_player_character();
     // 先缓存上次快照值，供文末「与上次交谈时相比」段并排显示（各段随后会回写新值）
-    const std::string prev_weather = who.ai_last_weather;
-    const std::string prev_temp = who.ai_last_temp;
-    const std::string prev_region = who.ai_last_region;
-    const std::string prev_town = who.ai_last_town;
-    const std::string prev_worn = who.ai_last_worn;
-    const std::string prev_player_worn = who.ai_last_player_worn;
-    const int prev_npc_pain = who.ai_last_pain;
-    const int prev_npc_hp = who.ai_last_hp;
-    const int prev_npc_wounded = who.ai_last_wounded_parts;
-    const int prev_player_pain = who.ai_last_player_pain;
-    const int prev_player_hp = who.ai_last_player_hp;
-    const int prev_player_wounded = who.ai_last_player_wounded_parts;
-    const int prev_scene_turn = who.ai_last_scene_turn;
+    const std::string prev_weather = who.ai.ai_last_weather;
+    const std::string prev_temp = who.ai.ai_last_temp;
+    const std::string prev_region = who.ai.ai_last_region;
+    const std::string prev_town = who.ai.ai_last_town;
+    const std::string prev_worn = who.ai.ai_last_worn;
+    const std::string prev_player_worn = who.ai.ai_last_player_worn;
+    const int prev_npc_pain = who.ai.ai_last_pain;
+    const int prev_npc_hp = who.ai.ai_last_hp;
+    const int prev_npc_wounded = who.ai.ai_last_wounded_parts;
+    const int prev_player_pain = who.ai.ai_last_player_pain;
+    const int prev_player_hp = who.ai.ai_last_player_hp;
+    const int prev_player_wounded = who.ai.ai_last_player_wounded_parts;
+    const int prev_scene_turn = who.ai.ai_last_scene_turn;
     // 距上次对话的间隔统一由快照基线 prev_scene_turn 计算（「# 当前场景」与
     // 「# 与上次交谈时相比」共用），避免两处一个「1 天前」一个「刚刚」自相矛盾、
     // 触发时间线校验。turn 换算分钟为 /60（见 calendar.h:261 to_minutes），给语义档位，
@@ -2856,8 +2856,8 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
         print_temperature( get_weather().get_temperature( who.pos_bub() ), 0 );
     scene_block += "- 天气：" + cur_weather + "，气温 " + cur_temp + "\n";
     if( update_baseline ) {
-        who.ai_last_weather = cur_weather;
-        who.ai_last_temp = cur_temp;
+        who.ai.ai_last_weather = cur_weather;
+        who.ai.ai_last_temp = cur_temp;
     }
     // 天气只讲天上、不讲脚下；补一行具体环境，供模型回答「你现在在哪」。
     // 车内优先，避免「室外+在车里」自相矛盾。
@@ -2932,14 +2932,14 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
     const std::string cur_region = overmap_buffer.ter( omt )->get_name( om_vision_level::full );
     scene_block += "- 你和" + player.get_name() + "所在区域（大地图）：" + cur_region + "\n";
     if( update_baseline ) {
-        who.ai_last_region = cur_region;
+        who.ai.ai_last_region = cur_region;
     }
     const tripoint_abs_sm omt_sm = coords::project_to<coords::sm>( omt );
     const city_reference cref = overmap_buffer.closest_city( omt_sm );
     const std::string cur_town = ( cref && cref.city != nullptr ) ? cref.city->name : "无";
     scene_block += "- 最近的城镇：" + cur_town + "\n";
     if( update_baseline ) {
-        who.ai_last_town = cur_town;
+        who.ai.ai_last_town = cur_town;
     }
     // 当前所在地所属势力：与侧边栏 faction_territory widget 同源，保证 AI 看到的与玩家看到的一致
     scene_block += "- 所有者：" + display::faction_text( player ).first + "\n";
@@ -3186,7 +3186,7 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
     const std::string cur_player_worn = worn_to_string( player );
     out += worn_visibility_to_string( player, false, player.get_name() );
     if( update_baseline ) {
-        who.ai_last_player_worn = cur_player_worn;
+        who.ai.ai_last_player_worn = cur_player_worn;
     }
     {
         const std::string player_dmg = worn_damage_to_string( player );
@@ -3211,7 +3211,7 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
     const std::string cur_worn = worn_to_string( who );
     out += worn_visibility_to_string( who, true, who.get_name() );
     if( update_baseline ) {
-        who.ai_last_worn = cur_worn;
+        who.ai.ai_last_worn = cur_worn;
     }
     {
         const std::string npc_dmg = worn_damage_to_string( who );
@@ -3344,13 +3344,13 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
     };
 
     if( update_baseline ) {
-        who.ai_last_pain = cur_npc_pain;
-        who.ai_last_hp = cur_npc_hp;
-        who.ai_last_wounded_parts = cur_npc_wounded;
-        who.ai_last_player_pain = cur_player_pain;
-        who.ai_last_player_hp = cur_player_hp;
-        who.ai_last_player_wounded_parts = cur_player_wounded;
-        who.ai_last_scene_turn = to_turn<int>( calendar::turn );
+        who.ai.ai_last_pain = cur_npc_pain;
+        who.ai.ai_last_hp = cur_npc_hp;
+        who.ai.ai_last_wounded_parts = cur_npc_wounded;
+        who.ai.ai_last_player_pain = cur_player_pain;
+        who.ai.ai_last_player_hp = cur_player_hp;
+        who.ai.ai_last_player_wounded_parts = cur_player_wounded;
+        who.ai.ai_last_scene_turn = to_turn<int>( calendar::turn );
     }
 
     // 现场与近期见闻先注入；紧接其后的「与上次交谈时相比」与「体感重点」便于模型对照

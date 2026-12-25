@@ -511,7 +511,7 @@ static bool ai_memory_save_impl( npc &who,
 // 常规保存：游标/计数沿用 who 的当前值（压缩成功时由压缩流程显式推进）
 bool ai_memory_save( npc &who, const std::vector<std::pair<std::string, std::string>> &hist )
 {
-    return ai_memory_save_impl( who, hist, who.ai_chat_cursor );
+    return ai_memory_save_impl( who, hist, who.ai.ai_chat_cursor );
 }
 
 // 摘要文件路径：与记忆文件同目录，文件名加 _summary 后缀，玩家可外置编辑
@@ -573,7 +573,7 @@ std::string ai_section( const std::string &text, const std::string &tag,
 ai_summary_block ai_summary_block_of( const npc &who )
 {
     ai_summary_block b;
-    b.slots = who.ai_chat_slots;
+    b.slots = who.ai.ai_chat_slots;
     b.has_sections = !b.slots.empty();
     return b;
 }
@@ -1095,8 +1095,8 @@ static void ai_bg_finish_task( ai_bg_compress_task &task )
     }
     if( target != nullptr && target->get_name() == task.npc_name &&
         ai_memory_file( *target ).u8string() == task.mem_path ) {
-        target->ai_chat_slots = new_slots;
-        target->ai_chat_cursor = task.end;
+        target->ai.ai_chat_slots = new_slots;
+        target->ai.ai_chat_cursor = task.end;
     }
     if( const auto tally_it = g_ai_token_tally.find( task.npc_id );
         tally_it != g_ai_token_tally.end() ) {
@@ -1248,9 +1248,9 @@ std::string ai_compress_if_needed( npc &who, bool manual, dialogue_window *d_win
     // 以文件为唯一真相源：压缩前重读历史，玩家在对话间隙的修改在此生效
     if( std::optional<std::vector<std::pair<std::string, std::string>>> from_file =
             ai_memory_load( who ) ) {
-        who.ai_chat_history = std::move( *from_file );
+        who.ai.ai_chat_history = std::move( *from_file );
     }
-    std::vector<std::pair<std::string, std::string>> &hist = who.ai_chat_history;
+    std::vector<std::pair<std::string, std::string>> &hist = who.ai.ai_chat_history;
     const std::pair<std::size_t, std::size_t> win = ai_history_window();
     // 两种模式，保留量语义分开：
     //   手动（按「整理记忆」）：保留最近「手动压缩保留轮数」轮原文做衔接，其余并入摘要；
@@ -1266,7 +1266,7 @@ std::string ai_compress_if_needed( npc &who, bool manual, dialogue_window *d_win
     // 自动压缩的间隔按「距上次压缩游标之后新增的条数」算，不是历史总长。
     // 原文全量保留、总长只增不减；若拿总长比阈值，一旦越过阈值就每次对话结束都压，
     // 且压完游标落末尾后重复调用仍满足条件 → 同一批连压多次。游标钳到总长内防减下溢。
-    const std::size_t safe_cursor = std::min( who.ai_chat_cursor, hist.size() );
+    const std::size_t safe_cursor = std::min( who.ai.ai_chat_cursor, hist.size() );
     if( !manual && hist.size() - safe_cursor < compress_threshold ) {
         return "";   // 距上次压缩未攒够设定轮数，留到下次对话结束再判断
     }
@@ -1546,8 +1546,8 @@ std::string ai_compress_if_needed( npc &who, bool manual, dialogue_window *d_win
         }
         return manual ? "整理失败：记忆写盘失败（可能被其他程序占用），本轮放弃。" : "";
     }
-    who.ai_chat_slots = new_blk.slots;
-    who.ai_chat_cursor = end;
+    who.ai.ai_chat_slots = new_blk.slots;
+    who.ai.ai_chat_cursor = end;
 
     // 压缩是唯一的上下文重置点：请求无状态、模型从不累计上下文，[上下文累计] 只是
     // 本进程累计提交的输入量。压缩后旧窗口被摘要取代，从这里重新起算。

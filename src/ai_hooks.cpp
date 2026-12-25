@@ -61,7 +61,7 @@ talk_session_guard::talk_session_guard( npc *who ) : who( who )
 talk_session_guard::~talk_session_guard()
 {
     if( who != nullptr ) {
-        who->ai_last_talk_turn = to_turn<int>( calendar::turn );
+        who->ai.ai_last_talk_turn = to_turn<int>( calendar::turn );
     }
 }
 
@@ -74,8 +74,8 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
         std::string character_name = who->get_name();
         const int npc_id = who->getID().get_value();
 
-        if( !who->portrait_id.empty() ) {
-            std::string portrait_key = who->portrait_id;
+        if( !who->ai.portrait_id.empty() ) {
+            std::string portrait_key = who->ai.portrait_id;
             image = get_character_picture( portrait_key );
         }
         if( image == nullptr ) {
@@ -84,14 +84,14 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
         // ===== 多表情立绘：手动锁定 > 士气档位 > 状态规则 > manifest 默认槽 > 单图兜底 =====
         // 仅当选项开启且角色目录下有表情包时生效；否则走原有 AI 动态立绘路径。
         if( image == nullptr && ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) ) {
-            const std::string portrait_key = who->portrait_id.empty()
-                                             ? character_name : who->portrait_id;
+            const std::string portrait_key = who->ai.portrait_id.empty()
+                                             ? character_name : who->ai.portrait_id;
             if( !get_character_expression_slots( portrait_key ).empty() ) {
                 const expression_manifest manifest = load_expression_manifest( portrait_key );
                 int slot = -1;
                 // 1. 玩家锁定槽（模板/存档预设；按 C 临时切换不写这里）
-                if( who->portrait_slot >= 0 ) {
-                    slot = who->portrait_slot;
+                if( who->ai.portrait_slot >= 0 ) {
+                    slot = who->ai.portrait_slot;
                 }
                 // 2. 士气档位：按 morale_word 档位匹配文件名末尾情绪词，同档随机
                 if( slot < 0 ) {
@@ -122,7 +122,7 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
                 image = get_npc_dynamic_picture( npc_id );
                 has_existing_image = ( image != nullptr );
 
-                if( has_existing_image && who->BUILT_ai_prompt_for_image != current_prompt ) {
+                if( has_existing_image && who->ai.BUILT_ai_prompt_for_image != current_prompt ) {
                     need_update = true;
                 }
             }
@@ -161,7 +161,7 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
                             assure_dir_exist( image_path.substr( 0, last_slash ) );
                         }
                         if( network::parse_pollinations_image_response( result.response_body, image_path ) ) {
-                            who->BUILT_ai_prompt_for_image = current_prompt;
+                            who->ai.BUILT_ai_prompt_for_image = current_prompt;
                             image = get_npc_dynamic_picture( npc_id );
                         } else {
                             add_msg( m_bad, string_format( "AI图片解析失败！HTTP状态码：%d",
@@ -190,7 +190,7 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
     session->set_base_image( d_win, image );
     // 开场角标：玩家锁定槽标 [手动]，否则按士气档位标 [士气]
     {
-        const bool manual = who != nullptr && who->portrait_slot >= 0;
+        const bool manual = who != nullptr && who->ai.portrait_slot >= 0;
         d_win.set_expression_label(
             format_expression_badge( expression_label, manual ? "手动" : "士气" ) );
     }
@@ -213,7 +213,7 @@ void finish_talk_session( npc &who )
     ai_compress_if_needed( who, false );
     // 摘要写盘统一放在这里：压缩过就用新内容，没压缩则与内存一致。
     // 只有内存摘要非空才写：避免给从未压缩过的 NPC 凭空生成空壳摘要文件。
-    if( !who.ai_chat_slots.empty() ) {
+    if( !who.ai.ai_chat_slots.empty() ) {
         ai_summary_save( who, ai_summary_block_of( who ) );
     }
 }
@@ -239,7 +239,7 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                     // 直接把条数报出来，避免界面停在提示上被当成卡死。
                     d_win.add_to_history(
                         string_format( _( "正在整理记忆（全量重建，历史 %d 条）…（按 ESC 取消）" ),
-                                       static_cast<int>( ai_npc->ai_chat_history.size() ) ),
+                                       static_cast<int>( ai_npc->ai.ai_chat_history.size() ) ),
                         _( "系统" ), c_yellow );
                     ui_manager::redraw();
                     const std::string result = ai_compress_if_needed( *ai_npc, true, &d_win );
@@ -331,8 +331,8 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                 // 当前槽按角色名记在内存里（不写存档），关对话/关游戏即失效。
                 if( ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) ) {
                     if( npc *portrait_npc = d.actor( true )->get_npc() ) {
-                        const std::string portrait_key = portrait_npc->portrait_id.empty()
-                                                         ? portrait_npc->get_name() : portrait_npc->portrait_id;
+                        const std::string portrait_key = portrait_npc->ai.portrait_id.empty()
+                                                         ? portrait_npc->get_name() : portrait_npc->ai.portrait_id;
                         const std::vector<int> slots = get_character_expression_slots( portrait_key );
                         if( !slots.empty() ) {
                             static std::map<std::string, int> display_slot; // 角色名 → 当前槽，缺席 = 未切换过

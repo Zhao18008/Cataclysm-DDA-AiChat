@@ -737,8 +737,8 @@ static std::string proactive_expression_prompt_section( const npc &who )
     if( ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE ) != 1 ) {
         return std::string();
     }
-    const std::string portrait_key = who.portrait_id.empty()
-                                     ? who.get_name() : who.portrait_id;
+    const std::string portrait_key = who.ai.portrait_id.empty()
+                                     ? who.get_name() : who.ai.portrait_id;
     const std::vector<std::string> labels = get_character_expression_labels( portrait_key );
     if( labels.empty() ) {
         return std::string();
@@ -769,8 +769,8 @@ std::string build_system_prompt( npc &who )
     sys += "# 你是谁\n";
     sys += "- 你是 " + npc_name + "，正与 " + player_name + " 结伴行动。\n";
     // 自定义主动发言提示词：整段替换内置规则；空则用默认（与自由对话提示词同一编辑范式）
-    if( !who.ai_proactive_prompt.empty() ) {
-        sys += who.ai_proactive_prompt + "\n";
+    if( !who.ai.ai_proactive_prompt.empty() ) {
+        sys += who.ai.ai_proactive_prompt + "\n";
     } else {
         sys += default_proactive_prompt_text();
     }
@@ -778,10 +778,10 @@ std::string build_system_prompt( npc &who )
            " 的态度说话，使用简体中文。\n";
 
     std::string persona;
-    if( !who.ai_free_chat_prompt.empty() ) {
-        persona = who.ai_free_chat_prompt;
-    } else if( !who.ai_prompt.empty() && who.ai_prompt != ai_default_polish_prompt() ) {
-        persona = who.ai_prompt;
+    if( !who.ai.ai_free_chat_prompt.empty() ) {
+        persona = who.ai.ai_free_chat_prompt;
+    } else if( !who.ai.ai_prompt.empty() && who.ai.ai_prompt != ai_default_polish_prompt() ) {
+        persona = who.ai.ai_prompt;
     }
     if( !persona.empty() ) {
         // 只取核心人设与禁区：超长时按字符截断，不把十几段大范例全部塞进来
@@ -1312,7 +1312,7 @@ void maybe_push_unresolved_topic()
     const int silent_min = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_UNRESOLVED_SILENT ) );
     const int silent_turns = to_turns<int>( time_duration::from_minutes( silent_min ) );
     // ai_last_scene_turn 由正式对话推进，主动发言的快照传 false 不会动它
-    if( who->ai_last_scene_turn >= 0 && now_turn - who->ai_last_scene_turn < silent_turns ) {
+    if( who->ai.ai_last_scene_turn >= 0 && now_turn - who->ai.ai_last_scene_turn < silent_turns ) {
         return;
     }
     const std::vector<std::string> topics = ai_proactive_unresolved_topics( *who );
@@ -1493,8 +1493,8 @@ void ai_proactive_poll()
                 expression_label = tail_expression_label;
             }
         }
-        const std::string portrait_key = who->portrait_id.empty()
-                                         ? who->get_name() : who->portrait_id;
+        const std::string portrait_key = who->ai.portrait_id.empty()
+                                         ? who->get_name() : who->ai.portrait_id;
 #if defined( TILES )
         if( !expression_label.empty() ) {
             expression_slot = find_character_expression_slot_by_label( portrait_key,

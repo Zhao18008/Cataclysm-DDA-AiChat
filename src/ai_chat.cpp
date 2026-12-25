@@ -203,9 +203,9 @@ std::string build_prompt( npc &n, bool for_image )
     std::string template_str = "";
     std::string prompt = "";
     if( !for_image ) {
-        template_str = !n.ai_prompt.empty() ? n.ai_prompt : basic_prompt;
+        template_str = !n.ai.ai_prompt.empty() ? n.ai.ai_prompt : basic_prompt;
     } else {
-        template_str = !n.ai_prompt_for_image.empty() ? n.ai_prompt_for_image : basic_prompt_for_image;
+        template_str = !n.ai.ai_prompt_for_image.empty() ? n.ai.ai_prompt_for_image : basic_prompt_for_image;
     }
     prompt = fill_prompt( template_str, n, for_image );
     return prompt;
@@ -751,17 +751,17 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         const std::string npc_name = who->get_name();
         const std::string player_name = get_player_character().get_name();
         // 立绘 key 与开场一致（portrait_id 优先，否则显示名）；本轮已应用的表情槽，防重复切图
-        const std::string portrait_key = who->portrait_id.empty() ? npc_name : who->portrait_id;
+        const std::string portrait_key = who->ai.portrait_id.empty() ? npc_name : who->ai.portrait_id;
         int last_applied_slot = -1;
         std::string system_prompt = string_format( free_chat_prompt,
                                    npc_name, player_name,     // 你是谁：我是谁、对面是谁
                                    npc_name, player_name,     // 核心规则：以谁的身份、对谁的态度
                                    player_name, npc_name );   // 核心规则：谁提出要求、用谁的口吻
         // 自由对话人设：优先专用提示词，其次 NPC 的 AI 人设（排除默认润色模板 basic_prompt）
-        if( !who->ai_free_chat_prompt.empty() ) {
-            system_prompt += "\n# 人物设定（务必遵循）\n" + who->ai_free_chat_prompt + "\n";
-        } else if( !who->ai_prompt.empty() && who->ai_prompt != basic_prompt ) {
-            system_prompt += "\n# 你的专属设定（务必遵循）\n" + who->ai_prompt + "\n";
+        if( !who->ai.ai_free_chat_prompt.empty() ) {
+            system_prompt += "\n# 人物设定（务必遵循）\n" + who->ai.ai_free_chat_prompt + "\n";
+        } else if( !who->ai.ai_prompt.empty() && who->ai.ai_prompt != basic_prompt ) {
+            system_prompt += "\n# 你的专属设定（务必遵循）\n" + who->ai.ai_prompt + "\n";
         }
         // 职业背景自述（job_description 是人设来源；无职业或空描述时不注入，避免"无职业/我在闲逛"式空话）
         if( who->myclass.is_valid() ) {
@@ -777,7 +777,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         system_prompt += ai_expression_prompt_section( portrait_key );
 
         // 本次与该 NPC 的多轮对话上下文；挂在 NPC 对象上，随存档持久化（退出重进、读档均保留）
-        std::vector<std::pair<std::string, std::string>> &hist = who->ai_chat_history;
+        std::vector<std::pair<std::string, std::string>> &hist = who->ai.ai_chat_history;
 
         // 后台自动压缩互斥：同一 NPC 若还有未落盘的后台压缩，先等它完成（可按 ESC 取消），
         // 避免读到的 _summary.txt / 游标与后台写回互相覆盖。
@@ -803,7 +803,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         {
             const ai_memory_meta dmeta = ai_memory_meta_load( *who );
             if( dmeta.has_header ) {
-                who->ai_chat_cursor = std::min( dmeta.cursor, hist.size() );
+                who->ai.ai_chat_cursor = std::min( dmeta.cursor, hist.size() );
             }
         }
 
@@ -815,10 +815,10 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         // 必须放在 build_scene_snapshot 之前：快照里的「距上次对话」等按文件内容计算
         if( std::optional<ai_summary_block> blk = ai_summary_load( *who ) ) {
             if( blk->has_sections ) {
-                who->ai_chat_slots = std::move( blk->slots );
+                who->ai.ai_chat_slots = std::move( blk->slots );
             } else {
                 // 摘要文件存在但无内容：玩家清空记忆
-                who->ai_chat_slots.clear();
+                who->ai.ai_chat_slots.clear();
             }
         }
 
@@ -856,33 +856,33 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         // 请求失败或回复为空（均不写入历史），回滚到请求前值，让「与上次交谈时相比」的
         // 基线只在对话真正写入历史后推进；否则取消/失败轮后下一轮会把未完成请求的快照
         // 当成「上次」，还会丢掉这段时间里玩家真实的状态变化。
-        const std::string saved_last_weather = who->ai_last_weather;
-        const std::string saved_last_temp = who->ai_last_temp;
-        const std::string saved_last_region = who->ai_last_region;
-        const std::string saved_last_town = who->ai_last_town;
-        const std::string saved_last_worn = who->ai_last_worn;
-        const std::string saved_last_player_worn = who->ai_last_player_worn;
-        const int saved_last_pain = who->ai_last_pain;
-        const int saved_last_hp = who->ai_last_hp;
-        const int saved_last_wounded_parts = who->ai_last_wounded_parts;
-        const int saved_last_player_pain = who->ai_last_player_pain;
-        const int saved_last_player_hp = who->ai_last_player_hp;
-        const int saved_last_player_wounded_parts = who->ai_last_player_wounded_parts;
-        const int saved_last_scene_turn = who->ai_last_scene_turn;
+        const std::string saved_last_weather = who->ai.ai_last_weather;
+        const std::string saved_last_temp = who->ai.ai_last_temp;
+        const std::string saved_last_region = who->ai.ai_last_region;
+        const std::string saved_last_town = who->ai.ai_last_town;
+        const std::string saved_last_worn = who->ai.ai_last_worn;
+        const std::string saved_last_player_worn = who->ai.ai_last_player_worn;
+        const int saved_last_pain = who->ai.ai_last_pain;
+        const int saved_last_hp = who->ai.ai_last_hp;
+        const int saved_last_wounded_parts = who->ai.ai_last_wounded_parts;
+        const int saved_last_player_pain = who->ai.ai_last_player_pain;
+        const int saved_last_player_hp = who->ai.ai_last_player_hp;
+        const int saved_last_player_wounded_parts = who->ai.ai_last_player_wounded_parts;
+        const int saved_last_scene_turn = who->ai.ai_last_scene_turn;
         const auto restore_scene_baseline = [&]() {
-            who->ai_last_weather = saved_last_weather;
-            who->ai_last_temp = saved_last_temp;
-            who->ai_last_region = saved_last_region;
-            who->ai_last_town = saved_last_town;
-            who->ai_last_worn = saved_last_worn;
-            who->ai_last_player_worn = saved_last_player_worn;
-            who->ai_last_pain = saved_last_pain;
-            who->ai_last_hp = saved_last_hp;
-            who->ai_last_wounded_parts = saved_last_wounded_parts;
-            who->ai_last_player_pain = saved_last_player_pain;
-            who->ai_last_player_hp = saved_last_player_hp;
-            who->ai_last_player_wounded_parts = saved_last_player_wounded_parts;
-            who->ai_last_scene_turn = saved_last_scene_turn;
+            who->ai.ai_last_weather = saved_last_weather;
+            who->ai.ai_last_temp = saved_last_temp;
+            who->ai.ai_last_region = saved_last_region;
+            who->ai.ai_last_town = saved_last_town;
+            who->ai.ai_last_worn = saved_last_worn;
+            who->ai.ai_last_player_worn = saved_last_player_worn;
+            who->ai.ai_last_pain = saved_last_pain;
+            who->ai.ai_last_hp = saved_last_hp;
+            who->ai.ai_last_wounded_parts = saved_last_wounded_parts;
+            who->ai.ai_last_player_pain = saved_last_player_pain;
+            who->ai.ai_last_player_hp = saved_last_player_hp;
+            who->ai.ai_last_player_wounded_parts = saved_last_player_wounded_parts;
+            who->ai.ai_last_scene_turn = saved_last_scene_turn;
         };
 
         // 省略主语的短追问（如问完「橙子有什么营养」后紧接「具体有多少含量？」）：
@@ -950,8 +950,8 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         // 动态段按「慢变在前 → 每轮变化在后」重排，最大化前缀缓存命中：
         // # 长期摘要 → # 近期经历摘要 → 场景快照 → 按需 lookup_* → 物品状态标签释义 → # 你刚才主动说过
         // 分层长期记忆注入（无实质内容则不注入）：最慢变，放最前
-        if( ai_slots_has_content( who->ai_chat_slots ) ) {
-            dynamic_prompt += "\n# 长期摘要（结构化，较早发生，供回忆）\n" + who->ai_chat_slots + "\n";
+        if( ai_slots_has_content( who->ai.ai_chat_slots ) ) {
+            dynamic_prompt += "\n# 长期摘要（结构化，较早发生，供回忆）\n" + who->ai.ai_chat_slots + "\n";
         }
 
         // 近期经历摘要（过程总结）：与长期摘要同层，为空则整段不输出
@@ -1061,7 +1061,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         const size_t history_inject_msgs = ai_history_window().first;
         const size_t win_start = hist.size() > history_inject_msgs
                                  ? hist.size() - history_inject_msgs : 0;
-        const size_t inject_start = std::min( std::max( win_start, who->ai_chat_cursor ),
+        const size_t inject_start = std::min( std::max( win_start, who->ai.ai_chat_cursor ),
                                               hist.size() );
         std::vector<std::pair<std::string, std::string>> hist_inject(
             hist.begin() + inject_start, hist.end() );
@@ -1127,7 +1127,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
                 log << string_format( "[history 注入 %d 条（起点 %d，游标 %d，共 %d 条）]\n",
                                       static_cast<int>( inject_hist_count ),
                                       static_cast<int>( inject_start ),
-                                      static_cast<int>( who->ai_chat_cursor ),
+                                      static_cast<int>( who->ai.ai_chat_cursor ),
                                       static_cast<int>( hist.size() ) );
                 if( legacy_dropped > 0 ) {
                     log << "[历史清理] 旧格式无时间前缀，丢弃 " << legacy_dropped
