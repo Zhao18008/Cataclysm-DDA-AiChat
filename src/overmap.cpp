@@ -8220,3 +8220,10 @@ overmap_special_id overmap_special_migration::migrate( const overmap_special_id 
     }
     return old_id;
 }
+
+// AI 上下文用：overmap_special 的全局注册表 specials 定义在本文件匿名 namespace 里，
+// 外部链接不到。这里导出只读拷贝 —— 条目数固定（约 272），拷贝开销可忽略。
+std::vector<overmap_special> get_all_overmap_specials()
+{
+    return specials.get_all();
+}

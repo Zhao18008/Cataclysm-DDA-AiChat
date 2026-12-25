@@ -26,6 +26,14 @@ namespace Messages
 {
 
 std::vector<std::pair<std::string, std::string>> recent_messages( size_t count );
+
+// 带回合数的版本：turn 为该消息发生时的游戏回合数（to_turns<int>），供 AI 上下文物色"历史"消息
+struct recent_message {
+    std::string time_text;
+    std::string text;
+    int turn = 0;
+};
+std::vector<recent_message> recent_messages_ex( size_t count );
 bool has_debug_filter( debugmode::debug_filter type );
 void add_msg( std::string msg );
 void add_msg( const game_message_params &params, std::string msg );

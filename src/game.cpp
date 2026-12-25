@@ -158,6 +158,7 @@
 #include "monstergenerator.h"
 #include "move_mode.h"
 #include "mtype.h"
+#include "network.h"
 #include "npc.h"
 #include "npctrade.h"
 #include "omdata.h"
@@ -227,6 +228,15 @@
 #else
 #define UNUSED
 #endif
+
+// 后台任务轮询（npctalk.cpp 定义）：主循环驱动后台压缩请求并在完成后静默落盘
+void ai_poll_background_tasks();
+// 清理后台任务（npctalk.cpp 定义）：读档/新建世界时丢弃旧存档未完成的压缩
+void ai_clear_background_tasks();
+// 主动发言轮询（ai_proactive.cpp 定义）
+void ai_proactive_poll();
+// 主动发言提示条计时推进（ai_proactive.cpp 定义）；返回 true 表示需要重绘
+bool ai_proactive_tick();
 
 static const activity_id ACT_TRAIN( "ACT_TRAIN" );
 static const activity_id ACT_TRAIN_TEACHER( "ACT_TRAIN_TEACHER" );
@@ -786,6 +796,8 @@ void game::reenter_fullscreen()
  */
 void game::setup()
 {
+    // 新建世界 / 读档前先丢弃旧存档遗留的后台压缩任务，避免结果写错存档
+    ai_clear_background_tasks();
     new_game = true;
     {
         static_popup popup;
@@ -2562,6 +2574,18 @@ int game::inventory_item_menu( item_location locThisItem,
 // Returns true if input requires breaking out into a game action.
 bool game::handle_mouseview( input_context &ctxt, std::string &action )
 {
+    // 主地图等待输入时（每 125ms 超时循环一次）驱动后台网络请求：
+    // 玩家停在原地发呆看屏幕时，后台请求也能继续完成，不必等走一步才收包。
+    network::pump_background();
+    ai_poll_background_tasks();
+    ai_proactive_poll();
+    // 提示条倒计时/淡出：即使玩家静止不动，也按真实时间推进并触发重绘
+    if( ai_proactive_tick() ) {
+        invalidate_main_ui_adaptor();
+        ui_manager::redraw_invalidated();
+        refresh_display();
+    }
+
     std::optional<tripoint_bub_ms> liveview_pos;
 
     do {
@@ -3994,6 +4018,12 @@ void game::invalidate_main_ui_adaptor() const
     if( ui ) {
         ui->invalidate_ui();
     }
+}
+
+bool game::is_main_ui_on_top() const
+{
+    shared_ptr_fast<ui_adaptor> ui = main_ui_adaptor.lock();
+    return ui && ui_manager::is_adaptor_on_top( ui.get() );
 }
 
 void game::mark_main_ui_adaptor_resize() const

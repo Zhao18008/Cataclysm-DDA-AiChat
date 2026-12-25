@@ -178,6 +178,9 @@ class uistatedata
         bool list_item_priority_active = false;
         bool list_item_init = false; // NOLINT(cata-serialize)
 
+        // 对话侧栏显示模式：0=静态立绘，1=贴图预览（移植自 Breeze）
+        int npc_dialogue_display_mode = 0;
+
         // construction menu selections
         std::string construction_filter;
         construction_group_str_id last_construction = construction_group_str_id::NULL_ID();

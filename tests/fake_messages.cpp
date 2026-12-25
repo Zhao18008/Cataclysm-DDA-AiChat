@@ -32,6 +32,19 @@ std::vector<std::pair<std::string, std::string>> Messages::recent_messages( size
 {
     return messages;
 }
+std::vector<Messages::recent_message> Messages::recent_messages_ex( size_t count )
+{
+    std::vector<Messages::recent_message> result;
+    const size_t start = messages.size() > count ? messages.size() - count : 0;
+    for( size_t i = start; i < messages.size(); ++i ) {
+        recent_message r;
+        r.time_text = messages[i].first;
+        r.text = messages[i].second;
+        r.turn = to_turn<int>( calendar::turn );
+        result.push_back( r );
+    }
+    return result;
+}
 bool Messages::has_debug_filter( debugmode::debug_filter )
 {
     return true;

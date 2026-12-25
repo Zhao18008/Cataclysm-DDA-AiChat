@@ -369,8 +369,32 @@ class messages_impl
 
             std::transform( begin( messages ) + offset, end( messages ), back_inserter( result ),
             []( const game_message & msg ) {
-                return std::make_pair( to_string_time_of_day( msg.timestamp_in_turns ),
+                return std::make_pair( string_format( "%02d:%02d",
+                                                      hour_of_day<int>( msg.timestamp_in_turns ),
+                                                      minute_of_hour<int>( msg.timestamp_in_turns ) ),
                                        msg.get_with_count() );
+            } );
+
+            return result;
+        }
+
+        std::vector<Messages::recent_message> recent_messages_ex( size_t count ) const {
+            count = std::min( count, messages.size() );
+
+            std::vector<Messages::recent_message> result;
+            result.reserve( count );
+
+            const int offset = static_cast<std::ptrdiff_t>( messages.size() - count );
+
+            std::transform( begin( messages ) + offset, end( messages ), back_inserter( result ),
+            []( const game_message & msg ) {
+                Messages::recent_message r;
+                r.time_text = string_format( "%02d:%02d",
+                                             hour_of_day<int>( msg.timestamp_in_turns ),
+                                             minute_of_hour<int>( msg.timestamp_in_turns ) );
+                r.text = msg.get_with_count();
+                r.turn = to_turn<int>( msg.timestamp_in_turns );
+                return r;
             } );
 
             return result;
@@ -434,6 +458,11 @@ bool message_exceeds_ttl( const game_message &message )
 std::vector<std::pair<std::string, std::string>> Messages::recent_messages( const size_t count )
 {
     return player_messages.recent_messages( count );
+}
+
+std::vector<Messages::recent_message> Messages::recent_messages_ex( const size_t count )
+{
+    return player_messages.recent_messages_ex( count );
 }
 
 bool Messages::has_debug_filter( debugmode::debug_filter type )

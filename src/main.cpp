@@ -50,6 +50,7 @@
 #include "main_menu.h"
 #include "mapsharing.h"
 #include "memory_fast.h"
+#include "network.h"
 #include "options.h"
 #include "ordered_static_globals.h"
 #include "output.h"
@@ -133,6 +134,9 @@ int start_logger( const char *app_name )
 
 #endif //__ANDROID__
 
+// 清理后台任务（npctalk.cpp 定义）：退出 / 回主菜单时取消未完成的后台压缩请求
+void ai_clear_background_tasks();
+
 namespace
 {
 
@@ -149,6 +153,10 @@ void exit_handler( int s )
 
         int exit_status = 0;
         g.reset();
+
+        // 退出前先中止后台压缩任务，再释放所有未完成的 curl easy/multi handle
+        ai_clear_background_tasks();
+        network::cleanup();
 
         catacurses::endwin();
 
@@ -817,6 +825,8 @@ int main( int argc, const char *argv[] )
         get_options().get_option( "SKIP_VERIFICATION" ).setValue( "true" );
     }
 
+    network::init();
+
     // Now we do the actual game.
 
 #if defined(DEBUG_CURSES_CURSOR)
@@ -862,6 +872,8 @@ int main( int argc, const char *argv[] )
         shared_ptr_fast<ui_adaptor> ui = g->create_or_get_main_ui_adaptor();
         get_event_bus().send<event_type::game_begin>( getVersionString() );
         while( !do_turn() ) {}
+        // 退出到主菜单：丢弃本局遗留的后台压缩任务，避免下一局写错存档
+        ai_clear_background_tasks();
     }
 
     exit_handler( -999 );

@@ -2,10 +2,7 @@
     "name": "cdda-vcpkg-dependencies",
     "version-string": "0.I",
     "dependencies": [
-        {
-          "name": "sdl2",
-          "version>=": "2.26.4#0"
-        },
+        "sdl2",
         {
           "name": "sdl2-image",
           "features": [ "libjpeg-turbo" ]
@@ -15,10 +12,6 @@
           "features": [ "libflac", "mpg123", "libmodplug" ]
         },
         "sdl2-ttf",
-        {
-          "name": "pdcurses",
-          "version>=": "3.9#4"
-        }
-    ],
-    "builtin-baseline": "f6672d8e480ccdecddfad3fd1b838ba369ffe6cd"
+        "curl"
+    ]
 }

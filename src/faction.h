@@ -40,12 +40,22 @@ std::string fac_combat_ability_text( int val );
 class JsonObject;
 class JsonOut;
 class JsonValue;
+class faction_template;
 class item;
 class npc;
 
 namespace npc_factions
 {
 void finalize();
+/**
+ * 全部势力模板（JSON 加载后固定，含 mod 势力）。
+ * 与 `g->faction_manager_ptr->all()` 的区别：后者是**存档里的实例**，读档时由
+ * `faction_manager::deserialize()` 填入，只包含存档记录过的势力（通常缺若干模板势力，
+ * 外加一堆 `solo_<NPC名>` 的个人势力）；而 `create_if_needed()` 首句是
+ * `if( !factions.empty() ) return;`，非空时不会补全缺失的模板。
+ * 需要「这个势力是什么」这类百科信息时用本函数，不要用 all()。
+ */
+const std::vector<faction_template> &all_faction_templates();
 enum class relationship : int {
     kill_on_sight,
     watch_your_back,

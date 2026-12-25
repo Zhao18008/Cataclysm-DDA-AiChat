@@ -279,6 +279,12 @@ namespace ui_manager
  **/
 void invalidate( const rectangle<point> &rect, bool reenable_uis_below );
 /**
+ * 判断给定 ui_adaptor 是否正处于 UI 栈顶（最上层）。
+ * 供末层覆盖绘制（如主地图 Toast）做模态屏蔽：仅当主地图 UI 位于栈顶时才绘制。
+ * 传入 nullptr 或栈为空时返回 false。
+ **/
+bool is_adaptor_on_top( const ui_adaptor *ui );
+/**
  * Invalidate the top window and redraw all invalidated windows.
  * Note that `ui_manager` may redraw multiple times when a `ui_adaptor` callback
  * calls `debugmsg`, the game window is resized, or the system requests a redraw,

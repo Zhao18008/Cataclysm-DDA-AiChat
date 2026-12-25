@@ -513,6 +513,11 @@ void invalidate( const rectangle<point> &rect, const bool reenable_uis_below )
     ui_adaptor::invalidate( rect, reenable_uis_below );
 }
 
+bool is_adaptor_on_top( const ui_adaptor *ui )
+{
+    return ui != nullptr && !ui_stack.empty() && &ui_stack.back().get() == ui;
+}
+
 void redraw()
 {
     ui_adaptor::redraw();

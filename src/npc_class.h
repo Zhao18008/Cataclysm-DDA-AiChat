@@ -127,6 +127,16 @@ class npc_class
         std::string get_name() const;
         std::string get_job_description() const;
 
+        // AI 提示词（移植自 Breeze）
+        std::string ai_prompt;
+        std::string ai_prompt_for_image;
+        const std::string &get_ai_prompt() const {
+            return ai_prompt;
+        }
+        const std::string &get_ai_prompt_for_image() const {
+            return ai_prompt_for_image;
+        }
+
         int roll_strength() const;
         int roll_dexterity() const;
         int roll_intelligence() const;

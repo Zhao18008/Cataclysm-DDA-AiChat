@@ -207,6 +207,7 @@ class options_manager
         void add_options_world_default();
         void add_options_debug();
         void add_options_android();
+        void add_options_ai();
         void load();
         bool save() const;
         std::string show( bool ingame = false, bool world_options_only = false, bool with_tabs = true );

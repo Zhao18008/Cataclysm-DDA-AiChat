@@ -502,6 +502,11 @@ void npc_factions::finalize()
     g->faction_manager_ptr->create_if_needed();
 }
 
+const std::vector<faction_template> &npc_factions::all_faction_templates()
+{
+    return all_templates;
+}
+
 void faction_manager::clear()
 {
     factions.clear();
