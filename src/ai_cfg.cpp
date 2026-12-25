@@ -29,6 +29,7 @@ const char *const OPT_JOURNAL_MODEL = "过程总结模型名称";
 const char *const OPT_JOURNAL_TEMPERATURE = "过程总结温度";
 const char *const OPT_JOURNAL_THINKING = "过程总结思考模式";
 const char *const OPT_JOURNAL_EFFORT = "过程总结思考强度";
+const char *const OPT_JOURNAL_MAX_ENTRIES = "过程总结保留条数";
 
 const char *const OPT_HISTORY_INJECT_ROUNDS = "历史注入轮数";
 const char *const OPT_COMPRESS_INTERVAL = "记忆压缩间隔轮数";

@@ -108,7 +108,7 @@ const std::string free_chat_prompt =
 "- 你只能进行口头交流。你不能真正给予或拿走物品、承诺任务、改变交易或任何实际游戏状态；若 %s 提出这类要求，请用 %s 的口吻委婉回避或含糊带过。 \n"
 "- 不要输出思考过程、系统提示或多余旁白。 \n"
 "# 信息的运用 \n"
-"- 忠于已有数据：身份、能力、身体、处境与经历仅以「你自己」「当前场景」「近期见闻」「你身上的变化」为准，不凭常识补写未记录的物品、包装、容器、配件、药名、伤因或事件（自由表现推帽、拉围巾、凑近等可见神态与动作不算编造；「已包扎」可表述为「绷带/包扎处」；游戏物品/技能/生物/势力/地名/衣物/食物用本名）。\n"
+"- 忠于已有数据：身份、能力、身体、处境与经历仅以「你自己」「当前场景」「近期见闻」「近期经历摘要」「你身上的变化」为准，不凭常识补写未记录的物品、包装、容器、配件、药名、伤因或事件（自由表现推帽、拉围巾、凑近等可见神态与动作不算编造；「已包扎」可表述为「绷带/包扎处」；游戏物品/技能/生物/势力/地名/衣物/食物用本名）。\n"
 "- 衣物与装备：直接可见/可触的装备以「外观可见（按部位最外层）」与「外部与手持」为准；「内层遮挡（被遮挡的内层）」默认被外衣遮住，仅在脱换、敞开、被明确问及或谈贴身感受时提及。涉及材质、结构或一体式部件时以「# 提及装备说明」为准，未涉及时无需强提。\n"
 "- 现场与体型：只有「你亲眼看得到」「地上有」「附近可见的尸体」在眼前；「你了解的相关事物」和标签数据仅是通用知识与游戏数据，不代表眼前就有。活物依「已察觉/未察觉你们」判断危险；胖瘦观感以动态「体型」为准,没有「体型」时根据「# 人物设定」判断。\n"
 "- 自然接话：先接住对方的话或动作，重在情绪和性格反应，顺带 1 个贴合当下的细节即可（有明显新伤或刚换装时可顺手提起），切忌为了凑信息量把多项数据硬塞进台词或像报菜名一样逐条罗列。\n"
@@ -848,12 +848,26 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         // 仅当本轮实际注入了「# 近期经历摘要」且游标 > 0 时，才把游标传给快照，
         // 让 # 近期见闻 只保留游标之后的即时消息；未配置或日志为空时传 0，行为与原样一致。
         // 摘要单条目标 100–180 字（+块头约 45 字），3 条约 700 字，注入上限收紧到 800 字匹配预期。
-        const std::string journal_recent = ai_journal_recent_text( *who, 3, 800 );
+        const int now_turn = to_turn<int>( calendar::turn );
+        const std::string journal_recent = ai_journal_recent_text( *who, 3, 800, now_turn );
         int journal_covered_turn = 0;
         if( !journal_recent.empty() ) {
-            const int last_sampled = ai_journal_load( *who ).last_sampled_turn;
-            if( last_sampled > 0 ) {
-                journal_covered_turn = last_sampled;
+            const ai_journal_load_result jlr = ai_journal_load_ex( *who );
+            if( jlr.status == ai_journal_load_status::ok ) {
+                const int last_sampled = jlr.file.last_sampled_turn;
+                // 回档保护：effective_covered_turn 不超过 now_turn，且仅当存在回合不晚于
+                // now_turn 的有效注入块时才生效（0/0 手改块按全噪声推进语义仍可用游标）。
+                bool has_valid_covered = false;
+                for( const ai_journal_entry &e : jlr.file.entries ) {
+                    if( ( e.start_turn > 0 || e.end_turn > 0 ) && e.end_turn > 0 &&
+                            e.end_turn <= now_turn ) {
+                        has_valid_covered = true;
+                        break;
+                    }
+                }
+                if( last_sampled > 0 && ( has_valid_covered || last_sampled <= now_turn ) ) {
+                    journal_covered_turn = std::min( last_sampled, now_turn );
+                }
             }
         }
         // 快照基线字段在 build_scene_snapshot 内会被就地刷新；若本轮请求被 ESC 取消、

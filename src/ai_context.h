@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <set>
@@ -12,6 +13,10 @@
 class Character;
 struct itype;
 class npc;
+namespace Messages
+{
+struct recent_message;
+}
 
 // 玩家与 NPC 的最近一次社交互动（进程内全局，不写存档）。
 // key = npc->getID().get_value()，避免用指针（重载/读档后失效）。
@@ -157,6 +162,7 @@ bool ai_parse_time_stamp_ex( const std::string &s, int &year, int &season_idx, i
 // 区间采样结果。底层读的是 Messages::recent_messages_ex 的消息窗口，该窗口受游戏选项
 // MESSAGE_LIMIT 的 pop_front 裁剪：早于 window_min_turn 的消息已不在内存里，采样器看不到
 // （不是被清洗规则滤掉，而是窗口里根本没有）。调用方可用 window_min_turn 判断是否有缺口。
+// kept_lines 保留的行正文（不含时间/回合前缀），供纯逻辑测试与调用方复用。
 struct ai_journal_sample {
     // 逐行「- [时刻 | 回合 N] 正文」，按时间升序，行间以 \n 连接，末尾无换行。
     // 时刻用 ai_scene_time_label()（同天 HH:MM，跨天带日号）。
@@ -168,16 +174,32 @@ struct ai_journal_sample {
     bool truncated = false;      // 是否因条数/字符上限丢弃了较早的记录
     int window_min_turn = 0;     // 当前消息窗口内最早一条的回合（受 MESSAGE_LIMIT 限制）；无消息为 0
     int window_max_turn = 0;     // 当前消息窗口内最晚一条的回合；无消息为 0
+    int scanned_max_turn = 0;    // 区间内实际扫描到的原始消息最大回合（全噪声时用于游标推进）
+    std::vector<std::string> kept_lines; // 保留行的正文，按回合边界升序
 };
 
 // 从当前消息窗口采样 [min_turn, max_turn] 闭区间内的游戏消息，复用「# 近期见闻」的清洗管道
 // （去色→噪声黑名单→人称替换→剥符号→尸体截断），NPC 自己的穿/脱衣事件照常保留为普通行。
 // 回合 < 0 视为异常时间戳丢弃；回合 0 是合法的游戏起始回合，min_turn <= 0 时纳入。
 // 相邻且清洗后正文完全相同的消息合并为一行并标注「（连续×N）」。
-// 超过 max_lines 条或 max_chars 字符（按 Unicode 字符数，中文算 1）时优先保留区间末尾最新的
-// 记录，置 truncated = true；区间无效（max_turn < min_turn 或 max_turn < 0）返回空结果。
+// 超限时按回合边界正序切块（head-chunk）：保留从最早回合起的完整回合组，仅当单回合自身超限时
+// 在该回合内按行取到上限，置 truncated = true；区间无效（max_turn < min_turn 或 max_turn < 0）返回空结果。
 ai_journal_sample ai_sample_messages_in_range( int min_turn, int max_turn, npc &who,
         size_t max_lines = 300, size_t max_chars = 10000 );
+
+// 纯逻辑正序回合边界切块：lines 每行格式为「- [时刻 | 回合 N] 正文」，按回合分组。
+// 返回保留的行及是否因上限截断；result.covered_max_turn 为最后保留行的回合。
+ai_journal_sample ai_journal_select_head_chunks( const std::vector<std::string> &lines,
+        size_t max_lines = 300, size_t max_chars = 10000 );
+
+// 纯逻辑采样元数据：从消息快照计算窗口边界、区间原始条数与已扫描最大回合（不依赖游戏全局状态）。
+// 供 ai_sample_messages_in_range 与单测共用，避免采样元数据在后续切块返回时被覆盖丢失。
+ai_journal_sample ai_journal_sample_metadata( const std::vector<Messages::recent_message> &all,
+        int min_turn, int max_turn );
+
+// 把 head-chunk 结果与采样元数据合并为同一次采样的完整结果（供生产路径与单测共用）。
+ai_journal_sample ai_journal_merge_sample_metadata( ai_journal_sample chunk,
+        const ai_journal_sample &meta );
 
 // ===== 过程总结日志 ai_memory/<NPC>_journal.txt（独立外置文件，玩家可手改） =====
 
@@ -191,22 +213,84 @@ struct ai_journal_entry {
 
 struct ai_journal_file {
     int last_sampled_turn = 0;              // 文件头「上次采样回合」；文件不存在/缺失为 0
-    std::vector<ai_journal_entry> entries;  // 按文件顺序（旧 → 新）
+    int format_version = 0;                 // 0=旧版无标记；1=含「# 格式版本: 1」
+    std::vector<std::string> gap_notes;     // 头部的「# gap: 回合 X~Y 未在内存窗口内」等注释
+    std::vector<ai_journal_entry> entries;  // 按 start_turn 升序（0/0 手改块保留相对顺序）
 };
 
-// 读取过程总结日志；文件不存在/打不开返回 last_sampled_turn = 0 与空列表，不报错。
+enum class ai_journal_load_status {
+    missing,
+    ok,
+    io_error
+};
+
+struct ai_journal_load_result {
+    ai_journal_load_status status = ai_journal_load_status::missing;
+    ai_journal_file file;
+    std::string error;
+};
+
+// 读取过程总结日志；带显式状态区分 missing / ok / io_error。
 // 解析容错：允许空行、# 注释、缺失块头或 ==== 分隔、多余空白；无法识别的正文原样并入当前块。
+ai_journal_load_result ai_journal_load_ex( npc &who );
+// 兼容包装：缺失/读失败时返回空结构与游标 0
 ai_journal_file ai_journal_load( npc &who );
 
 // 生成块头「[第N年 季 第M日 HH:MM ~ HH:MM | 回合 A~B]」（跨天时两端都带日期）。
 std::string ai_journal_block_header( int start_turn, int end_turn );
 
-// 追加一条总结并更新「上次采样回合」（游标只增不减），只保留最近 max_entries 条后重写文件。
-// body 为空时不追加块，但仍会持久化游标（文件不存在则创建）。写失败返回 false。
+// 追加一条总结并更新「上次采样回合」（游标只增不减），只保留最近 max_entries 条后原子重写文件。
+// body 为空时不追加块，但仍会持久化游标（文件不存在则创建）。读失败/外部修改冲突/写失败返回 false。
 bool ai_journal_append( npc &who, int new_last_sampled_turn, int start_turn, int end_turn,
-                        const std::string &body, size_t max_entries = 20 );
+                        const std::string &body, size_t max_entries = 20,
+                        const std::vector<std::string> &gap_notes = {} );
+
+// 按 start_turn 有序插入/替换有交集的旧块，并更新游标；返回是否成功写盘。
+bool ai_journal_upsert( npc &who, int new_last_sampled_turn, int start_turn, int end_turn,
+                        const std::string &header, const std::string &body, size_t max_entries,
+                        const std::vector<std::string> &gap_notes = {},
+                        bool *out_replaced = nullptr );
 
 // 取最近 max_entries 条总结拼成可注入 Prompt 的文本（按时间升序，块间空行分隔），
 // 总字符数不超过 max_chars（Unicode 字符，中文算 1）；最新一条超长时截断并加「…」。
-// 无记录返回空串。
-std::string ai_journal_recent_text( npc &who, size_t max_entries = 3, size_t max_chars = 1200 );
+// now_turn > 0 时跳过 start_turn > now_turn 的未来块（回档过滤）；0/0 旧/手改块保留。
+std::string ai_journal_recent_text( npc &who, size_t max_entries = 3, size_t max_chars = 1200,
+                                    int now_turn = 0 );
+
+// 纯逻辑：在保留块头预算后按中文句末/分句标点截断正文并补「…」，供主动发言兜底注入。
+std::string ai_journal_proactive_excerpt( const std::string &header, const std::string &body,
+        size_t max_chars = 300 );
+
+// 纯逻辑：输出清洗与轻量校验。返回清洗后的正文；校验失败返回空串并在 reason 写原因。
+// 轻微偏离 100–180 字（10–400 内）仅记日志告警正常接受。
+std::string ai_journal_sanitize_and_validate( const std::string &raw,
+        const std::string &finish_reason, std::string &reason );
+
+// 纯逻辑：解析块头中的回合区间（兼容半角/全角逗号千分位，防 int 溢出）。
+void ai_journal_parse_header( const std::string &header, int &start_turn, int &end_turn );
+
+// 纯逻辑：从文件文本解析过程总结日志（供单测直接覆盖解析容错）。
+ai_journal_file ai_journal_parse_text( const std::string &text );
+
+// 纯逻辑：把过程总结日志序列化为纯文本（classic locale，写盘前供单测覆盖）。
+std::string ai_journal_serialize_text( const ai_journal_file &jf, const std::string &npc_name,
+                                       int npc_id );
+
+// 纯逻辑：现有块区间是否已连续覆盖 [min_turn, max_turn]。
+bool ai_journal_range_is_covered( const std::vector<ai_journal_entry> &entries,
+                                  int min_turn, int max_turn );
+
+// 纯逻辑：MESSAGE_LIMIT 窗口缺口注释；无缺口返回空串。
+std::string ai_journal_window_gap_note( int min_turn, int window_min_turn );
+
+// 纯逻辑：取实际扫描到的最大回合（全噪声时用于游标推进；无有效回合返回 0）。
+int ai_journal_scanned_max_turn( const std::vector<int> &turns );
+
+// 纯逻辑：按路径执行一次「读 → 校验 → 合并/替换 → 原子写」，返回是否落盘。
+// 供单测覆盖 io_error 拒写、外部修改检测与原子写（不依赖 npc/游戏全局状态）。
+bool ai_journal_write_via_path( const std::filesystem::path &path,
+                                const std::string &npc_name, int npc_id,
+                                int new_last_sampled_turn, int start_turn, int end_turn,
+                                const std::string &header, const std::string &body,
+                                size_t max_entries, const std::vector<std::string> &gap_notes,
+                                bool *out_replaced = nullptr );

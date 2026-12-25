@@ -253,11 +253,19 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
             if( action == "AI_JOURNAL_SUMMARY" ) {
                 if( npc *ai_npc = d.actor( true )->get_npc() ) {
                     const int now = to_turn<int>( calendar::turn );
-                    const ai_journal_file jf = ai_journal_load( *ai_npc );
+                    const ai_journal_load_result lr = ai_journal_load_ex( *ai_npc );
+                    if( lr.status == ai_journal_load_status::io_error ) {
+                        const std::string tip = _( "过程总结日志读取失败，已拒绝覆写原文件。" );
+                        d_win.add_to_history( tip, _( "系统" ), c_light_red );
+                        popup( tip );
+                        ui_manager::redraw();
+                        return true;
+                    }
+                    const ai_journal_file &jf = lr.file;
                     const int last = jf.last_sampled_turn;
                     const int two_hours = to_turns<int>( 2_hours );
                     uilist menu;
-                    menu.title = _( "总结近期经历（测试）" );
+                    menu.title = _( "总结近期经历" );
                     menu.text = last > 0
                                  ? string_format( _( "上次采样回合：%d（%s）" ), last,
                                                   ai_time_stamp( time_point::from_turn( last ) ).c_str() )
@@ -268,59 +276,142 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                     menu.addentry( 3, true, 'd', _( "最近半天（6 小时）" ) );
                     menu.query();
                     if( menu.ret >= 0 && menu.ret <= 3 ) {
-                        if( menu.ret == 0 && last > 0 && now <= last ) {
-                            // 对话期间游戏时间不推进：明确提示，不再用 last + 1 > now 打印倒挂区间
-                            const std::string tip = _( "自上次采样以来游戏时间未推进，暂无新消息" );
-                            d_win.add_to_history( tip, _( "系统" ), c_light_gray );
+                        int min_turn = now - two_hours;
+                        if( menu.ret == 0 ) {
+                            min_turn = last > 0 ? last + 1 : now - two_hours;
+                        } else if( menu.ret == 1 ) {
+                            min_turn = now - to_turns<int>( 30_minutes );
+                        } else if( menu.ret == 2 ) {
+                            min_turn = now - two_hours;
+                        } else if( menu.ret == 3 ) {
+                            min_turn = now - to_turns<int>( 6_hours );
+                        }
+                        min_turn = std::max( 0, min_turn );
+                        const auto log_manual_skip = [&]( const std::string &reason ) {
                             std::ofstream log( ai_chat_log_path(), std::ios::app );
                             if( log.is_open() ) {
                                 log << string_format(
-                                        "[过程采样] 触发=手动 跳过：自上次采样以来游戏时间未推进（上次=%d，现在=%d）\n",
-                                        last, now );
+                                        "[过程采样] 触发=手动 跳过：%s（上次=%d，现在=%d，min_turn=%d）\n",
+                                        reason.c_str(), last, now, min_turn );
                             }
+                        };
+                        // 倒挂拦截：任意分支 min_turn > now 禁止生成倒挂块
+                        if( min_turn > now ) {
+                            const std::string tip = _( "所选区间起点晚于当前时刻（回档/时间倒流），已跳过。" );
+                            log_manual_skip( "区间起点晚于当前时刻" );
+                            d_win.add_to_history( tip, _( "系统" ), c_light_gray );
                             popup( tip );
                             ui_manager::redraw();
-                        } else {
-                            int min_turn = now - two_hours;
-                            if( menu.ret == 0 ) {
-                                min_turn = last > 0 ? last + 1 : now - two_hours;
-                            } else if( menu.ret == 1 ) {
-                                min_turn = now - to_turns<int>( 30_minutes );
-                            } else if( menu.ret == 2 ) {
-                                min_turn = now - two_hours;
-                            } else if( menu.ret == 3 ) {
-                                min_turn = now - to_turns<int>( 6_hours );
-                            }
-                            min_turn = std::max( 0, min_turn );
-                            d_win.add_to_history( _( "正在总结近期经历…（按 ESC 取消）" ),
-                                                  _( "系统" ), c_yellow );
-                            ui_manager::redraw();
-                            const ai_journal_run_result jr =
-                                ai_journal_summarize( *ai_npc, min_turn, now, true, 1, &d_win );
-                            if( jr.ok ) {
-                                // 手动总结已成功推进游标：本场对话不再触发自动总结，避免同区间重复
-                                ai_journal_mark_auto_checked();
-                            }
-                            d_win.add_to_history( jr.ui_text, _( "系统" ), c_light_gray );
-                            // 未配置时只记日志与历史提示，不弹窗；其余情况弹窗展示采样条数、耗时与摘要
-                            if( !jr.skipped_unconfigured ) {
-                                std::string popup_text = jr.ui_text;
-                                if( jr.cancelled ) {
-                                    popup_text = _( "已取消过程总结\n游标未推进。" );
-                                } else if( jr.ok ) {
-                                    popup_text = string_format(
-                                                     _( "过程总结完成\n原始 %d 条 / 保留 %d 条 / 耗时 %.2f 秒\n%s\n\n%s" ),
-                                                     jr.sample.raw_in_range_count, jr.sample.kept_count,
-                                                     static_cast<double>( jr.elapsed_ms ) / 1000.0,
-                                                     jr.header.c_str(), jr.summary.c_str() );
-                                } else if( jr.failed ) {
-                                    popup_text = string_format( _( "过程总结失败：%s\n游标未推进。" ),
-                                                                jr.error.c_str() );
-                                }
-                                popup( popup_text );
-                            }
-                            ui_manager::redraw();
+                            return true;
                         }
+                        if( menu.ret == 0 && last > 0 && now <= last ) {
+                            const std::string tip = _( "自上次采样以来游戏时间未推进，暂无新消息" );
+                            log_manual_skip( "自上次采样以来游戏时间未推进" );
+                            d_win.add_to_history( tip, _( "系统" ), c_light_gray );
+                            popup( tip );
+                            ui_manager::redraw();
+                            return true;
+                        }
+                        // 计算固定区间的重叠状态
+                        std::string skipped_covered_note;
+                        bool force_replace = false;
+                        if( menu.ret != 0 && last > 0 ) {
+                            if( now <= last ||
+                                    ai_journal_range_is_covered( jf.entries, min_turn, now ) ) {
+                                // 完全重叠：弹窗确认，取消则不操作
+                                const std::string ask = string_format(
+                                                            _( "所选区间已完全被已有过程总结覆盖（上次采样回合 %d）。\n是否强制重新总结并替换有交集的旧块？" ),
+                                                            last );
+                                if( !query_yn( ask ) ) {
+                                    const std::string tip = _( "已取消强制重总结，未修改过程总结。" );
+                                    log_manual_skip( "用户取消完全重叠重总结" );
+                                    d_win.add_to_history( tip, _( "系统" ), c_light_gray );
+                                    ui_manager::redraw();
+                                    return true;
+                                }
+                                force_replace = true;
+                            } else if( min_turn <= last ) {
+                                // 部分重叠：默认仅补记未覆盖部分
+                                const int skipped_to = last;
+                                min_turn = last + 1;
+                                const int orig_start = menu.ret == 1
+                                                       ? std::max( 0, now - to_turns<int>( 30_minutes ) )
+                                                       : ( menu.ret == 2 ? std::max( 0, now - two_hours )
+                                                           : std::max( 0, now - to_turns<int>( 6_hours ) ) );
+                                skipped_covered_note = string_format(
+                                                           _( "已跳过已覆盖区间（回合 %d~%d），仅补记 %d~%d。" ),
+                                                           orig_start, skipped_to, min_turn, now );
+                                ai_journal_log( "[过程采样] 触发=手动 部分重叠：" + skipped_covered_note );
+                            }
+                        }
+                        if( min_turn > now ) {
+                            const std::string tip = _( "所选区间已被完全覆盖，暂无新消息" );
+                            log_manual_skip( "部分重叠后无未覆盖尾部" );
+                            d_win.add_to_history( tip, _( "系统" ), c_light_gray );
+                            popup( tip );
+                            ui_manager::redraw();
+                            return true;
+                        }
+                        // 中间留空档保护：小窗口跳越了 last+1 之前的未覆盖回合，不盲目推进游标
+                        const int effective_cursor = ( !force_replace && last > 0 &&
+                                                       min_turn > last + 1 ) ? last : now;
+                        const int max_entries = std::max( 0,
+                                                          ai_cfg::get_int( ai_cfg::OPT_JOURNAL_MAX_ENTRIES ) );
+                        d_win.add_to_history( _( "正在总结近期经历…（按 ESC 取消）" ),
+                                              _( "系统" ), c_yellow );
+                        ui_manager::redraw();
+                        ai_journal_run_result jr;
+                        if( max_entries == 0 ) {
+                            // 0 模式：跳过 LLM，仅清空旧块并按规则推进游标
+                            const std::string tip = _( "过程总结保留条数为 0：仅清空旧记录并推进游标。" );
+                            if( ai_journal_append( *ai_npc, effective_cursor, 0, 0, "", 0 ) ) {
+                                jr.ok = true;
+                                jr.ui_text = tip;
+                            } else {
+                                jr.failed = true;
+                                jr.error = "写入 _journal.txt 失败";
+                                jr.ui_text = "过程总结写盘失败（游标未推进）。";
+                            }
+                        } else {
+                            jr = ai_journal_summarize( *ai_npc, min_turn, now, true, 1, &d_win,
+                                                       force_replace );
+                        }
+                        // 若小窗口留下空档，把游标限制回 last，避免跳过旧未覆盖回合
+                        if( jr.ok && effective_cursor < now ) {
+                            ai_journal_append( *ai_npc, effective_cursor, 0, 0, "",
+                                               static_cast<size_t>( max_entries ) );
+                            ai_journal_log( string_format(
+                                                "[过程摘要] 小窗口指定区间 [%d, %d]，游标保持 %d 以保留旧空档",
+                                                min_turn, now, effective_cursor ) );
+                        }
+                        if( !skipped_covered_note.empty() ) {
+                            jr.skipped_covered_note = skipped_covered_note;
+                            jr.ui_text += "\n" + skipped_covered_note;
+                        }
+                        if( jr.ok ) {
+                            ai_journal_mark_auto_checked();
+                        }
+                        d_win.add_to_history( jr.ui_text, _( "系统" ), c_light_gray );
+                        if( !jr.skipped_unconfigured ) {
+                            std::string popup_text = jr.ui_text;
+                            if( jr.cancelled ) {
+                                popup_text = _( "已取消过程总结\n游标未推进。" );
+                            } else if( jr.ok && max_entries > 0 ) {
+                                popup_text = string_format(
+                                                 _( "过程总结完成\n原始 %d 条 / 保留 %d 条 / 耗时 %.2f 秒\n%s\n\n%s" ),
+                                                 jr.sample.raw_in_range_count, jr.sample.kept_count,
+                                                 static_cast<double>( jr.elapsed_ms ) / 1000.0,
+                                                 jr.header.c_str(), jr.summary.c_str() );
+                                if( !jr.skipped_covered_note.empty() ) {
+                                    popup_text += "\n" + jr.skipped_covered_note;
+                                }
+                            } else if( jr.failed ) {
+                                popup_text = string_format( _( "过程总结失败：%s\n游标未推进。" ),
+                                                            jr.error.c_str() );
+                            }
+                            popup( popup_text );
+                        }
+                        ui_manager::redraw();
                     }
                 }
                 return true;

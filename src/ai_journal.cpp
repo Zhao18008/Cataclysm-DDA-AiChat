@@ -102,7 +102,7 @@ std::string ai_journal_system_prompt( const std::string &player_name )
 // min_lines：自动=5（不足 5 条暂不总结也不推进游标），手动=1（测试时只要有有效事件就总结）。
 // 失败（HTTP/解析/写盘）绝不推进游标；全部为噪声时仅推进游标避免重复空扫。
 ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn,
-        bool manual, int min_lines, dialogue_window *d_win )
+        bool manual, int min_lines, dialogue_window *d_win, bool replace_overlapping )
 {
     ai_journal_run_result out;
     const std::string trigger = manual ? "手动" : "自动";
@@ -114,10 +114,38 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
         out.ui_text = "未配置「" + missing + "」，已跳过过程总结。";
         return out;
     }
+    // 保留条数 = 0：不调用模型、清空旧块、仅推进游标
+    const int max_entries = std::max( 0, ai_cfg::get_int( ai_cfg::OPT_JOURNAL_MAX_ENTRIES ) );
+    if( max_entries == 0 ) {
+        const ai_journal_load_result lr = ai_journal_load_ex( who );
+        if( lr.status == ai_journal_load_status::io_error ) {
+            out.failed = true;
+            out.error = "过程总结日志读取失败，拒绝覆写";
+            out.ui_text = "过程总结日志读取失败（游标未推进）。";
+            return out;
+        }
+        // 即使消息窗口为空也检查是否需要清空已有旧块
+        const bool need_write = lr.status == ai_journal_load_status::missing ||
+                                !lr.file.entries.empty() || !lr.file.gap_notes.empty() ||
+                                lr.file.last_sampled_turn != max_turn;
+        if( need_write ) {
+            if( !ai_journal_append( who, max_turn, 0, 0, "", 0 ) ) {
+                out.failed = true;
+                out.error = "写入 _journal.txt 失败";
+                out.ui_text = "写入过程总结日志失败（游标未推进）。";
+                return out;
+            }
+            ai_journal_log( string_format( "[过程摘要] 保留条数=0：已清空旧块并推进游标 → %d",
+                                           max_turn ) );
+        }
+        out.no_events = true;
+        out.ok = true;
+        out.ui_text = "过程总结保留条数为 0：未调用模型，已清空旧记录并推进游标。";
+        return out;
+    }
     out.sample = ai_sample_messages_in_range( min_turn, max_turn, who );
     out.model = cfg.model;
     {
-        // 用 string_format 而非 stream << int：全局 locale 带千分位分组会把回合号写成 31,585,696
         const std::string sample_line = string_format(
             "[过程采样] 触发=%s 回合区间=[%d, %d] 窗口=[%d, %d] 原始=%d 清洗保留=%d 截断=%s",
             trigger.c_str(), min_turn, max_turn,
@@ -126,6 +154,14 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
             out.sample.truncated ? "是" : "否" );
         ai_journal_log( sample_line );
     }
+    // MESSAGE_LIMIT 窗口缺口告警：在块头前写入 # gap: 注释（旧版解析器当注释跳过）
+    std::vector<std::string> gap_notes;
+    const std::string gap_note = ai_journal_window_gap_note( min_turn, out.sample.window_min_turn );
+    if( !gap_note.empty() ) {
+        gap_notes.push_back( gap_note );
+        ai_journal_log( "[过程摘要] 警告：消息窗口缺口，" + gap_note +
+                        "（受 MESSAGE_LIMIT 裁剪，游标不会跨越该缺口）" );
+    }
     if( out.sample.raw_in_range_count == 0 ) {
         out.no_events = true;
         ai_journal_log( "[过程摘要] 该时间段无游戏消息，跳过" );
@@ -133,17 +169,19 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
         return out;
     }
     if( out.sample.kept_count == 0 ) {
-        // 全为噪声：只推进游标，避免下次重复空扫（不写块）
-        if( !ai_journal_append( who, max_turn, 0, 0, "" ) ) {
+        // 全为噪声：只推进到实际扫描到的最大噪声回合，避免下次重复空扫（不写块）
+        const int noise_cursor = std::max( 0, out.sample.scanned_max_turn );
+        if( !ai_journal_append( who, noise_cursor, 0, 0, "", static_cast<size_t>( max_entries ),
+                                gap_notes ) ) {
             out.failed = true;
             out.error = "写入 _journal.txt 失败";
             out.ui_text = "写入过程总结日志失败（游标未推进）。";
             return out;
         }
         out.no_events = true;
-        ai_journal_log( string_format( "[过程摘要] 采样全部为噪声，仅推进游标 → %d", max_turn ) );
+        ai_journal_log( string_format( "[过程摘要] 采样全部为噪声，仅推进游标 → %d", noise_cursor ) );
         out.ui_text = string_format( "采样原始 %d 条，清洗后全部为噪声；已推进游标至 %d。",
-                                     out.sample.raw_in_range_count, max_turn );
+                                     out.sample.raw_in_range_count, noise_cursor );
         return out;
     }
     if( out.sample.kept_count < min_lines ) {
@@ -163,7 +201,7 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
     user += "【游戏消息】（每行「- [时刻 | 回合 N] 正文」，按时间升序）\n";
     user += out.sample.formatted_text + "\n";
     if( out.sample.truncated ) {
-        user += "（注：记录过多，仅保留该时间段末尾的最新部分。）\n";
+        user += "（注：记录过多，仅保留该时间段从最早回合起按完整回合切分的部分。）\n";
     }
     user += "请只依据以上消息，写这段经历的客观简报（100–180 字）。";
 
@@ -232,25 +270,32 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
         out.ui_text = "过程总结请求失败，游标未推进。";
         return out;
     }
-    // 去掉首尾空白/换行；空则视为解析失败
-    const size_t b = raw.find_first_not_of( " \t\r\n" );
-    if( b == std::string::npos ) {
+    std::string validation_reason;
+    out.summary = ai_journal_sanitize_and_validate( raw, finish_reason, validation_reason );
+    if( out.summary.empty() ) {
         out.failed = true;
-        out.error = "模型返回为空";
-        ai_journal_log( "[过程摘要] 解析为空，游标未推进" );
-        out.ui_text = "过程总结解析为空，游标未推进。";
+        out.error = validation_reason.empty() ? "模型返回为空" : validation_reason;
+        ai_journal_log( "[过程摘要] 输出校验拒绝：" + out.error + "，游标未推进" );
+        out.ui_text = "过程总结输出校验未通过（" + out.error + "），游标未推进。";
         return out;
     }
-    const size_t e = raw.find_last_not_of( " \t\r\n" );
-    out.summary = raw.substr( b, e - b + 1 );
     out.header = header;
     out.prompt_tokens = p_tok;
     out.completion_tokens = c_tok;
     ai_journal_log( string_format( "[过程摘要] usage：输入 %d / 输出 %d（共 %d）",
                                    p_tok, c_tok, p_tok + c_tok ) );
     ai_journal_log( "[过程摘要] 正文：\n" + out.summary );
-    if( !ai_journal_append( who, max_turn, out.sample.covered_min_turn,
-                            out.sample.covered_max_turn, out.summary ) ) {
+    // 游标严格推进到 covered_max_turn，未覆盖的新消息留在 # 近期见闻 自然续接
+    const int cursor = std::max( 0, out.sample.covered_max_turn );
+    bool replaced = false;
+    const bool wrote = replace_overlapping
+                       ? ai_journal_upsert( who, cursor, out.sample.covered_min_turn,
+                                            out.sample.covered_max_turn, header, out.summary,
+                                            static_cast<size_t>( max_entries ), gap_notes, &replaced )
+                       : ai_journal_append( who, cursor, out.sample.covered_min_turn,
+                                            out.sample.covered_max_turn, out.summary,
+                                            static_cast<size_t>( max_entries ), gap_notes );
+    if( !wrote ) {
         out.failed = true;
         out.error = "写入 _journal.txt 失败";
         ai_journal_log( "[过程摘要] 写入失败，游标未推进" );
@@ -258,8 +303,11 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
         return out;
     }
     out.ok = true;
+    if( replaced ) {
+        ai_journal_log( "[过程摘要] 已替换有交集的旧块：" + header );
+    }
     ai_journal_log( string_format( "[过程摘要] 已写入 _journal.txt：%s，游标 → %d",
-                                   header.c_str(), max_turn ) );
+                                   header.c_str(), cursor ) );
     out.ui_text = string_format( "过程总结完成：原始 %d 条，保留 %d 条，耗时 %.2fs。",
                                  out.sample.raw_in_range_count, out.sample.kept_count,
                                  static_cast<double>( out.elapsed_ms ) / 1000.0 );
@@ -272,7 +320,12 @@ ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn
 bool ai_journal_auto_check( npc &who, dialogue_window *d_win )
 {
     const int now = to_turn<int>( calendar::turn );
-    const ai_journal_file jf = ai_journal_load( who );
+    const ai_journal_load_result lr = ai_journal_load_ex( who );
+    if( lr.status == ai_journal_load_status::io_error ) {
+        ai_journal_log( "[过程摘要] 日志读取失败，自动检查跳过（拒绝覆写）" );
+        return false;
+    }
+    const ai_journal_file &jf = lr.file;
     const int last = jf.last_sampled_turn;
     const int interval = to_turns<int>( 30_minutes );
     if( last > 0 && now - last < interval ) {
@@ -289,6 +342,14 @@ bool ai_journal_auto_check( npc &who, dialogue_window *d_win )
     const int two_hours = to_turns<int>( 2_hours );
     const int min_turn = last > 0 ? std::max( last + 1, now - two_hours ) : now - two_hours;
     if( min_turn > now ) {
+        ai_journal_log( string_format( "[过程摘要] 回档/时间倒流，自动检查跳过（min_turn=%d > now=%d）",
+                                       min_turn, now ) );
+        return false;
+    }
+    // 已被现有块区间覆盖的回合不重复总结（手动小窗口留空档时由后续会话自然续接）
+    if( ai_journal_range_is_covered( jf.entries, min_turn, now ) ) {
+        ai_journal_log( string_format( "[过程摘要] 区间 [%d, %d] 已被现有块覆盖，自动检查跳过",
+                                       min_turn, now ) );
         return false;
     }
     const ai_journal_run_result r = ai_journal_summarize( who, min_turn, now, false, 5, d_win );

@@ -12,12 +12,14 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "activity_type.h"
 #include "ai_cfg.h"
+#include "ai_internal.h"
 #include "ai_proactive.h"
 #include "ai_util.h"
 #include "basecamp.h"
@@ -5643,12 +5645,33 @@ std::string lookup_worn_details( const std::string &input, Character &c, const s
 // 复用 ai_memory_file 保证文件名清洗（Windows 非法字符替换）与同名冲突「_<NPC ID>」规则
 // 与 ai_memory/<NPC>.txt、<NPC>_summary.txt 完全一致，不另维护第二套规则。
 
-// 过程总结日志路径：与 npctalk.cpp 的 ai_summary_file 同规则（同目录 + 同 stem 加后缀）
+// 过程总结日志路径：默认 <stem>_journal.txt；若该文件首行明确属于另一 NPC ID，
+// 回退到 <base>_<id>_journal.txt，避免同名 NPC 串档。
 static std::filesystem::path ai_journal_path( npc &who )
 {
     const std::filesystem::path mem = ai_memory_file( who );
-    return mem.parent_path() /
-           std::filesystem::u8path( mem.stem().u8string() + "_journal.txt" );
+    const std::string base = mem.stem().u8string();
+    const std::string id_str = std::to_string( who.getID().get_value() );
+    const std::filesystem::path plain = mem.parent_path() /
+                                        std::filesystem::u8path( base + "_journal.txt" );
+    const std::string header_tag = "# AI 过程总结日志：";
+    const std::string id_tag = "（NPC ID " + id_str + "）";
+    std::error_code ec;
+    if( std::filesystem::exists( plain, ec ) ) {
+        std::ifstream in( plain, std::ios::binary );
+        std::string first;
+        if( in.is_open() ) {
+            std::getline( in, first );
+            if( !first.empty() && first.back() == '\r' ) {
+                first.pop_back();
+            }
+        }
+        if( first.rfind( header_tag, 0 ) == 0 && first.find( id_tag ) == std::string::npos ) {
+            return mem.parent_path() /
+                   std::filesystem::u8path( base + "_" + id_str + "_journal.txt" );
+        }
+    }
+    return plain;
 }
 
 // 去首尾空白（空格、制表符、CR、LF）
@@ -5708,8 +5731,8 @@ static std::string ai_journal_clip( const std::string &s, size_t max_chars )
     return ai_journal_truncate_chars( s, max_chars - 1 ) + "…";
 }
 
-// 从字符串里取第一个整数（跳过前面的冒号/空白等）；兼容千分位逗号（旧版曾写成 31,597,505）。
-// 没有数字返回 -1
+// 从字符串里取第一个整数（跳过前面的冒号/空白等）；兼容半角/全角逗号千分位与防 int 溢出。
+// 没有数字返回 -1。
 static int ai_journal_first_int( const std::string &s )
 {
     size_t i = 0;
@@ -5747,8 +5770,51 @@ static int ai_journal_first_int( const std::string &s )
     return static_cast<int>( neg ? -v : v );
 }
 
-// 从块头解析「回合 A~B」；兼容半角 ~ 与全角 ～、两侧空白。解析失败保持 0。
-static void ai_journal_parse_header( const std::string &header, int &start_turn, int &end_turn )
+// 分段的整数解析（跳过分隔符直到数字或到 end），与游标口径一致兼容半角/全角逗号并防溢出。
+// 起点无数字返回 -1。
+static int ai_journal_parse_int_at( const char *p, const char *&end_out )
+{
+    size_t i = 0;
+    while( p[i] != '\0' && !( p[i] >= '0' && p[i] <= '9' ) &&
+           !( p[i] == '-' && p[i + 1] >= '0' && p[i + 1] <= '9' ) &&
+           !( p[i] == ',' ) &&
+           !( p[i] == '\xEF' && p[i + 1] == '\xBC' && p[i + 2] == '\x8C' ) ) {
+        ++i;
+    }
+    bool neg = false;
+    if( p[i] == '-' ) {
+        neg = true;
+        ++i;
+    }
+    long long v = 0;
+    bool any_digit = false;
+    for( ; p[i] != '\0'; ++i ) {
+        const char c = p[i];
+        if( c >= '0' && c <= '9' ) {
+            any_digit = true;
+            v = v * 10 + ( c - '0' );
+            if( v > 2147483647LL ) {
+                v = 2147483647LL;
+            }
+        } else if( c == ',' ) {
+            continue;
+        } else if( c == '\xEF' && p[i + 1] == '\xBC' && p[i + 2] == '\x8C' ) {
+            i += 2;
+            continue;
+        } else {
+            break;
+        }
+    }
+    end_out = p + i;
+    if( !any_digit ) {
+        return -1;
+    }
+    return static_cast<int>( neg ? -v : v );
+}
+
+// 从块头解析「回合 A~B」；兼容半角 ~ 与全角 ～、两侧空白与半角/全角千分位逗号。
+// 解析失败保持 0。
+void ai_journal_parse_header( const std::string &header, int &start_turn, int &end_turn )
 {
     start_turn = 0;
     end_turn = 0;
@@ -5758,9 +5824,9 @@ static void ai_journal_parse_header( const std::string &header, int &start_turn,
         return;
     }
     const char *p = header.c_str() + pos + tag.size();
-    char *end1 = nullptr;
-    const long a = std::strtol( p, &end1, 10 );
-    if( end1 == p ) {
+    const char *end1 = nullptr;
+    const int a = ai_journal_parse_int_at( p, end1 );
+    if( a < 0 ) {
         return;
     }
     while( *end1 == ' ' || *end1 == '\t' ) {
@@ -5768,18 +5834,18 @@ static void ai_journal_parse_header( const std::string &header, int &start_turn,
     }
     if( *end1 == '~' ) {
         ++end1;
-    } else if( std::string( end1 ).rfind( "～", 0 ) == 0 ) {
+    } else if( *end1 == '\xEF' && end1[1] == '\xBD' && end1[2] == '\x9E' ) {
         end1 += 3; // 全角「～」UTF-8 为 EF BD 9E
     } else {
         return;
     }
-    char *end2 = nullptr;
-    const long b = std::strtol( end1, &end2, 10 );
-    if( end2 == end1 ) {
+    const char *end2 = nullptr;
+    const int b = ai_journal_parse_int_at( end1, end2 );
+    if( b < 0 ) {
         return;
     }
-    start_turn = static_cast<int>( a );
-    end_turn = static_cast<int>( b );
+    start_turn = a;
+    end_turn = b;
 }
 
 // 「====」分隔行：至少 3 个 =，允许两侧空白
@@ -5824,19 +5890,9 @@ std::string ai_journal_block_header( int start_turn, int end_turn )
                           db, hour_of_day<int>( tb ), minute_of_hour<int>( tb ), a, b );
 }
 
-ai_journal_file ai_journal_load( npc &who )
+ai_journal_file ai_journal_parse_text( const std::string &text )
 {
     ai_journal_file out;
-    const std::filesystem::path path = ai_journal_path( who );
-    std::error_code ec;
-    if( !std::filesystem::exists( path, ec ) ) {
-        return out;
-    }
-    std::ifstream in( path, std::ios::binary );
-    if( !in.is_open() ) {
-        ai_memory_log( "过程总结读取失败（可能被其他程序占用）：" + path.u8string() );
-        return out;
-    }
     bool in_block = false;
     bool have_header = false;
     std::string header;
@@ -5870,6 +5926,7 @@ ai_journal_file ai_journal_load( npc &who )
         header.clear();
         body_lines.clear();
     };
+    std::istringstream in( text );
     std::string line;
     while( std::getline( in, line ) ) {
         if( !line.empty() && line.back() == '\r' ) {
@@ -5883,6 +5940,15 @@ ai_journal_file ai_journal_load( npc &who )
         }
         if( !in_block ) {
             if( t.empty() || t[0] == '#' ) {
+                // 版本标记与缺口注释（# 格式版本: 1 / # gap: 回合 X~Y 未在内存窗口内）
+                if( t.rfind( "# 格式版本:", 0 ) == 0 || t.rfind( "# 格式版本：", 0 ) == 0 ) {
+                    const int v = ai_journal_first_int( t );
+                    if( v >= 0 ) {
+                        out.format_version = v;
+                    }
+                } else if( t.rfind( "# gap:", 0 ) == 0 || t.rfind( "# gap：", 0 ) == 0 ) {
+                    out.gap_notes.push_back( t );
+                }
                 continue;
             }
             if( t.rfind( "上次采样回合", 0 ) == 0 ) {
@@ -5900,9 +5966,9 @@ ai_journal_file ai_journal_load( npc &who )
             }
             continue;
         }
-        // 块内：第一条 [..] 行当块头；若块头之后又出现块头行，视为缺分隔符的下一块
-        if( !t.empty() && t[0] == '[' && ( !have_header || ai_journal_looks_like_header( t ) ) ) {
-            if( have_header && ai_journal_looks_like_header( t ) ) {
+        // 块内：仅标准块头行（[...回合...]）才开新块，避免误吞「[注]」等正文首行
+        if( !t.empty() && ai_journal_looks_like_header( t ) ) {
+            if( have_header ) {
                 flush_block();
                 in_block = true;
             }
@@ -5919,23 +5985,54 @@ ai_journal_file ai_journal_load( npc &who )
     return out;
 }
 
-// 重写整个日志文件（注释头 + 游标 + 各块）。写失败记入 AI 日志并返回 false。
-static bool ai_journal_write( npc &who, const ai_journal_file &jf )
+ai_journal_load_result ai_journal_load_ex( npc &who )
 {
+    ai_journal_load_result res;
     const std::filesystem::path path = ai_journal_path( who );
-    std::ofstream out( path, std::ios::binary | std::ios::trunc );
-    if( !out.is_open() ) {
-        ai_memory_log( "过程总结写入失败（可能被其他程序占用）：" + path.u8string() );
-        return false;
+    std::error_code ec;
+    if( !std::filesystem::exists( path, ec ) || ec ) {
+        res.status = ai_journal_load_status::missing;
+        return res;
     }
-    // 全局 locale 来自系统（Windows 中文环境带千分位分组），不 imbue classic 会把回合号
-    // 写成「31,597,505」，读取时被截成 31，导致自动触发重复总结且「近期见闻」去重失效
-    // （2026-12-20 实测 Bug 1/2）。游标也改用 string_format 显式输出十进制。
+    std::ifstream in( path, std::ios::binary );
+    if( !in.is_open() ) {
+        ai_memory_log( "过程总结读取失败（可能被其他程序占用）：" + path.u8string() );
+        res.status = ai_journal_load_status::io_error;
+        res.error = "过程总结日志无法打开：" + path.u8string();
+        return res;
+    }
+    const std::string text( ( std::istreambuf_iterator<char>( in ) ),
+                            std::istreambuf_iterator<char>() );
+    if( in.bad() ) {
+        ai_memory_log( "过程总结读取失败（流错误）：" + path.u8string() );
+        res.status = ai_journal_load_status::io_error;
+        res.error = "过程总结日志读取流错误：" + path.u8string();
+        return res;
+    }
+    res.status = ai_journal_load_status::ok;
+    res.file = ai_journal_parse_text( text );
+    return res;
+}
+
+ai_journal_file ai_journal_load( npc &who )
+{
+    return ai_journal_load_ex( who ).file;
+}
+
+std::string ai_journal_serialize_text( const ai_journal_file &jf, const std::string &npc_name,
+                                       int npc_id )
+{
+    // classic locale 保证整数绝不带千分位逗号（旧版中文 locale 曾把 31,597,505 写成带逗号）
+    std::ostringstream out;
     out.imbue( std::locale::classic() );
-    out << "# AI 过程总结日志：" << who.get_name()
-        << "（NPC ID " << who.getID().get_value() << "）\n";
+    out << "# AI 过程总结日志：" << npc_name
+        << "（NPC ID " << npc_id << "）\n";
     out << "# 可直接编辑：每块以 ==== 分隔，块头为 [日期 时间 ~ 时间 | 回合 A~B]，# 开头为注释\n";
-    out << "上次采样回合: " << string_format( "%d", jf.last_sampled_turn ) << "\n";
+    out << "# 格式版本: 1\n";
+    for( const std::string &note : jf.gap_notes ) {
+        out << note << "\n";
+    }
+    out << "上次采样回合: " << jf.last_sampled_turn << "\n";
     for( const ai_journal_entry &e : jf.entries ) {
         out << "====\n";
         if( !e.header.empty() ) {
@@ -5945,15 +6042,152 @@ static bool ai_journal_write( npc &who, const ai_journal_file &jf )
             out << e.body << "\n";
         }
     }
-    out.flush();
-    return out.good();
+    return out.str();
 }
 
-bool ai_journal_append( npc &who, int new_last_sampled_turn, int start_turn, int end_turn,
-                        const std::string &body, size_t max_entries )
+// 原子重写整个日志文件（注释头 + 游标 + 各块）；写失败记入 AI 日志并返回 false。
+static bool ai_journal_write( npc &who, const ai_journal_file &jf )
 {
-    ai_journal_file jf = ai_journal_load( who );
-    jf.last_sampled_turn = std::max( jf.last_sampled_turn, std::max( 0, new_last_sampled_turn ) );
+    const std::filesystem::path path = ai_journal_path( who );
+    const std::string text = ai_journal_serialize_text( jf, who.get_name(),
+                             who.getID().get_value() );
+    const bool ok = ai_atomic_write( path, [&]( std::ofstream & out ) {
+        out.imbue( std::locale::classic() );
+        out << text;
+    } );
+    if( !ok ) {
+        ai_memory_log( "过程总结写入失败：" + path.u8string() );
+    }
+    return ok;
+}
+
+namespace
+{
+// 按 start_turn 升序插入，保持 0/0 手改/旧块相对顺序；与 [a,b] 有交集的块替换。
+void ai_journal_upsert_entries( std::vector<ai_journal_entry> &entries,
+                                const ai_journal_entry &incoming, bool *out_replaced )
+{
+    const bool has_range = incoming.start_turn > 0 || incoming.end_turn > 0;
+    bool replaced = false;
+    std::vector<ai_journal_entry> merged;
+    merged.reserve( entries.size() + 1 );
+    bool inserted = !has_range;
+    const int a = incoming.start_turn;
+    const int b = incoming.end_turn;
+    for( const ai_journal_entry &e : entries ) {
+        const bool e_has_range = e.start_turn > 0 || e.end_turn > 0;
+        // 有区间的旧块若与新区间的回合范围相交，则替换（合并进 incoming）
+        if( has_range && e_has_range && e.start_turn <= b && e.end_turn >= a ) {
+            replaced = true;
+            continue;
+        }
+        if( !inserted && has_range && e_has_range && e.start_turn > b ) {
+            merged.push_back( incoming );
+            inserted = true;
+        }
+        merged.push_back( e );
+    }
+    if( !inserted ) {
+        merged.push_back( incoming );
+    }
+    entries = std::move( merged );
+    if( out_replaced != nullptr ) {
+        *out_replaced = replaced;
+    }
+}
+} // namespace
+
+bool ai_journal_range_is_covered( const std::vector<ai_journal_entry> &entries,
+                                  int min_turn, int max_turn )
+{
+    if( min_turn <= 0 || min_turn > max_turn ) {
+        return false;
+    }
+    std::vector<std::pair<int, int>> spans;
+    for( const ai_journal_entry &e : entries ) {
+        if( e.start_turn > 0 && e.end_turn >= e.start_turn ) {
+            spans.emplace_back( e.start_turn, e.end_turn );
+        }
+    }
+    if( spans.empty() ) {
+        return false;
+    }
+    std::sort( spans.begin(), spans.end() );
+    int reach = min_turn;
+    for( const auto &sp : spans ) {
+        // 闭区间相邻（前块 end=200、后块 start=201）视作连续覆盖，无空档
+        if( reach < 2147483647 && sp.first > reach + 1 ) {
+            return false;
+        }
+        reach = std::max( reach, sp.second );
+        if( reach >= max_turn ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ai_journal_window_gap_note( int min_turn, int window_min_turn )
+{
+    const int gap_lo = std::max( 0, min_turn );
+    if( window_min_turn <= gap_lo ) {
+        return std::string();
+    }
+    return string_format( "# gap: 回合 %d~%d 未在内存窗口内", gap_lo, window_min_turn - 1 );
+}
+
+int ai_journal_scanned_max_turn( const std::vector<int> &turns )
+{
+    int m = 0;
+    for( int t : turns ) {
+        if( t > m ) {
+            m = t;
+        }
+    }
+    return m;
+}
+
+bool ai_journal_write_via_path( const std::filesystem::path &path,
+                                const std::string &npc_name, int npc_id,
+                                int new_last_sampled_turn, int start_turn, int end_turn,
+                                const std::string &header, const std::string &body,
+                                size_t max_entries, const std::vector<std::string> &gap_notes,
+                                bool *out_replaced )
+{
+    if( out_replaced != nullptr ) {
+        *out_replaced = false;
+    }
+    ai_journal_load_status status = ai_journal_load_status::missing;
+    ai_journal_file jf;
+    {
+        std::error_code ec;
+        if( !std::filesystem::exists( path, ec ) || ec ) {
+            status = ai_journal_load_status::missing;
+        } else {
+            std::ifstream in( path, std::ios::binary );
+            if( !in.is_open() ) {
+                status = ai_journal_load_status::io_error;
+            } else {
+                const std::string text( ( std::istreambuf_iterator<char>( in ) ),
+                                        std::istreambuf_iterator<char>() );
+                if( in.bad() ) {
+                    status = ai_journal_load_status::io_error;
+                } else {
+                    status = ai_journal_load_status::ok;
+                    jf = ai_journal_parse_text( text );
+                }
+            }
+        }
+    }
+    if( status == ai_journal_load_status::io_error ) {
+        ai_memory_log( "过程总结读取失败，拒绝覆写原文件：" + path.u8string() );
+        return false;
+    }
+    ai_file_stamp_snapshot snap;
+    if( status == ai_journal_load_status::ok && !ai_file_stamp_capture( path, snap ) ) {
+        ai_memory_log( "过程总结文件 stamp 捕获失败，放弃本轮落盘：" + path.u8string() );
+        return false;
+    }
     const std::string trimmed_body = ai_journal_trim( body );
     if( !trimmed_body.empty() ) {
         int a = std::max( 0, start_turn );
@@ -5964,31 +6198,74 @@ bool ai_journal_append( npc &who, int new_last_sampled_turn, int start_turn, int
         ai_journal_entry e;
         e.start_turn = a;
         e.end_turn = b;
-        e.header = ai_journal_block_header( a, b );
+        e.header = header.empty() ? ai_journal_block_header( a, b ) : ai_journal_trim( header );
         e.body = trimmed_body;
-        jf.entries.push_back( std::move( e ) );
+        ai_journal_upsert_entries( jf.entries, e, out_replaced );
     }
-    if( max_entries > 0 && jf.entries.size() > max_entries ) {
+    jf.last_sampled_turn = std::max( jf.last_sampled_turn, std::max( 0, new_last_sampled_turn ) );
+    if( !gap_notes.empty() ) {
+        for( const std::string &note : gap_notes ) {
+            if( std::find( jf.gap_notes.begin(), jf.gap_notes.end(), note ) == jf.gap_notes.end() ) {
+                jf.gap_notes.push_back( note );
+            }
+        }
+    }
+    // max_entries == 0：清空全部旧块并保留游标
+    if( max_entries == 0 ) {
+        jf.entries.clear();
+        jf.gap_notes.clear();
+    } else if( jf.entries.size() > max_entries ) {
         jf.entries.erase( jf.entries.begin(),
                           jf.entries.begin() +
                           static_cast<std::ptrdiff_t>( jf.entries.size() - max_entries ) );
     }
-    return ai_journal_write( who, jf );
+    if( status == ai_journal_load_status::ok && !ai_file_stamp_matches( path, snap ) ) {
+        ai_memory_log( "过程总结文件在读写窗口内被外部修改，放弃本轮落盘：" + path.u8string() );
+        return false;
+    }
+    const std::string text = ai_journal_serialize_text( jf, npc_name, npc_id );
+    return ai_atomic_write( path, [&]( std::ofstream & out ) {
+        out.imbue( std::locale::classic() );
+        out << text;
+    } );
 }
 
-std::string ai_journal_recent_text( npc &who, size_t max_entries, size_t max_chars )
+bool ai_journal_upsert( npc &who, int new_last_sampled_turn, int start_turn, int end_turn,
+                        const std::string &header, const std::string &body, size_t max_entries,
+                        const std::vector<std::string> &gap_notes, bool *out_replaced )
+{
+    return ai_journal_write_via_path( ai_journal_path( who ), who.get_name(),
+                                      who.getID().get_value(), new_last_sampled_turn,
+                                      start_turn, end_turn, header, body, max_entries,
+                                      gap_notes, out_replaced );
+}
+
+bool ai_journal_append( npc &who, int new_last_sampled_turn, int start_turn, int end_turn,
+                        const std::string &body, size_t max_entries,
+                        const std::vector<std::string> &gap_notes )
+{
+    return ai_journal_upsert( who, new_last_sampled_turn, start_turn, end_turn, std::string(),
+                              body, max_entries, gap_notes );
+}
+
+std::string ai_journal_recent_text( npc &who, size_t max_entries, size_t max_chars, int now_turn )
 {
     if( max_entries == 0 || max_chars == 0 ) {
         return std::string();
     }
-    const ai_journal_file jf = ai_journal_load( who );
-    if( jf.entries.empty() ) {
+    const ai_journal_load_result lr = ai_journal_load_ex( who );
+    if( lr.status != ai_journal_load_status::ok || lr.file.entries.empty() ) {
         return std::string();
     }
+    const ai_journal_file &jf = lr.file;
     std::vector<std::string> picked; // 先按新→旧收集
     size_t used_chars = 0;
     for( size_t i = jf.entries.size(); i > 0 && picked.size() < max_entries; --i ) {
         const ai_journal_entry &e = jf.entries[i - 1];
+        // 回档过滤：未来块隐藏；start/end 均为 0 的旧/手改块保留
+        if( now_turn > 0 && ( e.start_turn > 0 || e.end_turn > 0 ) && e.start_turn > now_turn ) {
+            continue;
+        }
         std::string block;
         if( !e.header.empty() ) {
             block += e.header + "\n";
@@ -6019,15 +6296,202 @@ std::string ai_journal_recent_text( npc &who, size_t max_entries, size_t max_cha
     return out;
 }
 
-ai_journal_sample ai_sample_messages_in_range( int min_turn, int max_turn, npc &who,
+std::string ai_journal_proactive_excerpt( const std::string &header, const std::string &body,
+        size_t max_chars )
+{
+    if( max_chars == 0 ) {
+        return std::string();
+    }
+    const std::string hdr = ai_journal_trim( header );
+    const size_t hdr_len = hdr.empty() ? 0 : ai_journal_char_count( hdr ) + 1; // 含换行
+    if( hdr_len >= max_chars ) {
+        return ai_journal_clip( hdr, max_chars );
+    }
+    const size_t body_budget = max_chars - hdr_len;
+    std::string clipped = ai_journal_truncate_chars( body, body_budget > 1 ? body_budget - 1 : 0 );
+    // 在预算内最后一个中文句末/分句标点处收尾，避免腰斩
+    size_t cut = std::string::npos;
+    for( size_t i = 0; i < clipped.size(); ) {
+        const unsigned char c = static_cast<unsigned char>( clipped[i] );
+        size_t step = 1;
+        if( c >= 0xF0 ) {
+            step = 4;
+        } else if( c >= 0xE0 ) {
+            step = 3;
+        } else if( c >= 0xC0 ) {
+            step = 2;
+        }
+        const unsigned char c1 = i + 1 < clipped.size()
+                                 ? static_cast<unsigned char>( clipped[i + 1] ) : 0;
+        const unsigned char c2 = i + 2 < clipped.size()
+                                 ? static_cast<unsigned char>( clipped[i + 2] ) : 0;
+        if( step == 3 &&
+            ( ( c == 0xE3 && c1 == 0x80 && c2 == 0x82 ) ||
+              ( c == 0xEF && c1 == 0xBC && c2 == 0x9B ) ||
+              ( c == 0xEF && c1 == 0xBC && c2 == 0x8C ) ) ) {
+            cut = i + step; // 。 ； ，
+        } else if( step == 1 && ( c == '\n' || c == ';' || c == ',' ) ) {
+            cut = i + 1;
+        }
+        i += step;
+    }
+    if( cut != std::string::npos && cut > 0 ) {
+        clipped = clipped.substr( 0, cut );
+    } else {
+        clipped = ai_journal_truncate_chars( body, body_budget - 1 );
+    }
+    if( ai_journal_char_count( clipped ) < ai_journal_char_count( body ) ) {
+        clipped += "…";
+    }
+    return hdr + "\n" + clipped;
+}
+
+std::string ai_journal_sanitize_and_validate( const std::string &raw,
+        const std::string &finish_reason, std::string &reason )
+{
+    reason.clear();
+    if( finish_reason == "length" ) {
+        reason = "finish_reason=length（输出被截断）";
+        return std::string();
+    }
+    std::string s = ai_journal_trim( raw );
+    // 剥外层 Markdown 代码围栏（```text ... ```）与标题/无序列表前缀
+    if( s.rfind( "```", 0 ) == 0 ) {
+        const size_t nl = s.find( '\n' );
+        if( nl != std::string::npos ) {
+            s = ai_journal_trim( s.substr( nl + 1 ) );
+        } else {
+            s.clear();
+        }
+        const size_t fence = s.rfind( "```" );
+        if( fence != std::string::npos ) {
+            s = ai_journal_trim( s.substr( 0, fence ) );
+        }
+    }
+    std::vector<std::string> lines;
+    {
+        std::istringstream in( s );
+        std::string line;
+        while( std::getline( in, line ) ) {
+            std::string t = ai_journal_trim( line );
+            // Markdown 标题行整行剔除（标题文字不是简报正文）
+            if( !t.empty() && t[0] == '#' ) {
+                continue;
+            }
+            while( t.rfind( "- ", 0 ) == 0 || t.rfind( "* ", 0 ) == 0 ) {
+                t = ai_journal_trim( t.substr( 2 ) );
+            }
+            if( !t.empty() ) {
+                lines.push_back( std::move( t ) );
+            }
+        }
+    }
+    s.clear();
+    for( size_t i = 0; i < lines.size(); ++i ) {
+        if( i > 0 ) {
+            s += "\n";
+        }
+        s += lines[i];
+    }
+    s = ai_journal_trim( s );
+    if( s.empty() ) {
+        reason = "清洗后为空";
+        return std::string();
+    }
+    const size_t chars = ai_journal_char_count( s );
+    if( chars < 10 || chars > 400 ) {
+        reason = string_format( "字数异常（%d，允许 10~400）", static_cast<int>( chars ) );
+        return std::string();
+    }
+    if( chars < 100 || chars > 180 ) {
+        ai_memory_log( string_format( "[过程摘要] 字数轻微偏离目标 100–180（实际 %d），正常接受",
+                                      static_cast<int>( chars ) ) );
+    }
+    return s;
+}
+
+ai_journal_sample ai_journal_select_head_chunks( const std::vector<std::string> &lines,
         size_t max_lines, size_t max_chars )
 {
     ai_journal_sample result;
-    // 只读快照：recent_messages_ex(count) 取窗口尾部 min(count, messages.size()) 条。
-    // 这里传 Messages::size() 拿回当前窗口全部消息，不改 messages.{cpp,h}。
-    // 注意窗口本身受 MESSAGE_LIMIT 的 pop_front 裁剪：更早的消息已不在内存里。
-    const std::vector<Messages::recent_message> all =
-        Messages::recent_messages_ex( Messages::size() );
+    if( lines.empty() || max_lines == 0 || max_chars == 0 ) {
+        result.truncated = !lines.empty();
+        return result;
+    }
+    // 按回合分组，正序累加；超过上限时在上一回合边界截断
+    std::vector<std::vector<std::string>> groups;
+    std::vector<int> group_turns;
+    for( const std::string &line : lines ) {
+        const size_t pos = line.find( " | 回合 " );
+        const int turn = pos == std::string::npos ? -1 : ai_journal_first_int( line.substr( pos ) );
+        if( groups.empty() || group_turns.back() != turn ) {
+            groups.emplace_back();
+            group_turns.push_back( turn );
+        }
+        groups.back().push_back( line );
+    }
+    std::vector<std::string> kept;
+    size_t used_chars = 0;
+    for( size_t gi = 0; gi < groups.size(); ++gi ) {
+        const std::vector<std::string> &grp = groups[gi];
+        size_t grp_chars = 0;
+        for( size_t j = 0; j < grp.size(); ++j ) {
+            grp_chars += ai_journal_char_count( grp[j] ) + ( j > 0 ? 1 : 0 );
+        }
+        const size_t add_chars = grp_chars + ( kept.empty() ? 0 : 1 );
+        if( kept.size() + grp.size() <= max_lines && used_chars + add_chars <= max_chars ) {
+            for( const std::string &line : grp ) {
+                kept.push_back( line );
+            }
+            used_chars += add_chars;
+            continue;
+        }
+        // 兜底：单个回合自身超限（或已有内容放不下整组），则在该回合内按行取到上限
+        for( const std::string &line : grp ) {
+            const size_t len = ai_journal_char_count( line );
+            const size_t single_add = len + ( kept.empty() ? 0 : 1 );
+            if( !kept.empty() && ( kept.size() >= max_lines ||
+                                  used_chars + single_add > max_chars ) ) {
+                result.truncated = true;
+                break;
+            }
+            if( kept.empty() && ( single_add > max_chars || kept.size() >= max_lines ) ) {
+                kept.push_back( ai_journal_clip( line, max_chars ) );
+                used_chars += ai_journal_char_count( kept.back() );
+                result.truncated = true;
+                break;
+            }
+            kept.push_back( line );
+            used_chars += single_add;
+        }
+        if( result.truncated ) {
+            break;
+        }
+    }
+    std::string text;
+    for( size_t i = 0; i < kept.size(); ++i ) {
+        if( i > 0 ) {
+            text += "\n";
+        }
+        text += kept[i];
+    }
+    result.formatted_text = std::move( text );
+    result.kept_lines = std::move( kept );
+    result.kept_count = static_cast<int>( result.kept_lines.size() );
+    if( result.kept_count > 0 ) {
+        result.covered_min_turn = group_turns[0];
+        const std::string &last = result.kept_lines.back();
+        const size_t pos = last.find( " | 回合 " );
+        result.covered_max_turn = pos == std::string::npos ? -1 :
+                                  ai_journal_first_int( last.substr( pos ) );
+    }
+    return result;
+}
+
+ai_journal_sample ai_journal_sample_metadata( const std::vector<Messages::recent_message> &all,
+        int min_turn, int max_turn )
+{
+    ai_journal_sample result;
     bool have_window = false;
     for( const Messages::recent_message &m : all ) {
         if( m.turn < 0 ) {
@@ -6046,19 +6510,38 @@ ai_journal_sample ai_sample_messages_in_range( int min_turn, int max_turn, npc &
         return result;
     }
     const int lo = std::max( 0, min_turn );
-    std::vector<Messages::recent_message> in_range;
+    int in_range_count = 0;
     for( const Messages::recent_message &m : all ) {
-        if( m.turn < 0 ) {
+        if( m.turn < 0 || m.turn < lo || m.turn > max_turn ) {
             continue;
         }
-        if( m.turn < lo || m.turn > max_turn ) {
+        ++in_range_count;
+        result.scanned_max_turn = std::max( result.scanned_max_turn, m.turn );
+    }
+    result.raw_in_range_count = in_range_count;
+    return result;
+}
+
+ai_journal_sample ai_sample_messages_in_range( int min_turn, int max_turn, npc &who,
+        size_t max_lines, size_t max_chars )
+{
+    // 只读快照：recent_messages_ex(count) 取窗口尾部 min(count, messages.size()) 条。
+    // 这里传 Messages::size() 拿回当前窗口全部消息，不改 messages.{cpp,h}。
+    // 注意窗口本身受 MESSAGE_LIMIT 的 pop_front 裁剪：更早的消息已不在内存里。
+    const std::vector<Messages::recent_message> all =
+        Messages::recent_messages_ex( Messages::size() );
+    ai_journal_sample result = ai_journal_sample_metadata( all, min_turn, max_turn );
+    if( result.raw_in_range_count == 0 ) {
+        return result;
+    }
+    const int lo = std::max( 0, min_turn );
+    std::vector<Messages::recent_message> in_range;
+    in_range.reserve( static_cast<size_t>( result.raw_in_range_count ) );
+    for( const Messages::recent_message &m : all ) {
+        if( m.turn < 0 || m.turn < lo || m.turn > max_turn ) {
             continue;
         }
         in_range.push_back( m );
-    }
-    result.raw_in_range_count = static_cast<int>( in_range.size() );
-    if( in_range.empty() ) {
-        return result;
     }
     Character &player = get_player_character();
     const std::vector<ai_cleaned_message> cleaned =
@@ -6100,40 +6583,18 @@ ai_journal_sample ai_sample_messages_in_range( int min_turn, int max_turn, npc &
     if( lines.empty() ) {
         return result;
     }
-    if( max_lines == 0 || max_chars == 0 ) {
-        result.truncated = true;
-        return result;
-    }
-    // 从最新往回取，优先保留区间末尾的记录
-    std::vector<size_t> kept;
-    size_t used_chars = 0;
-    for( size_t i = lines.size(); i > 0; --i ) {
-        const size_t idx = i - 1;
-        const size_t len = ai_journal_char_count( lines[idx] );
-        const size_t add = len + ( kept.empty() ? 0 : 1 );
-        if( kept.size() >= max_lines || used_chars + add > max_chars ) {
-            if( kept.empty() ) {
-                // 最新一条单独超限：截断保留，避免整段空手而归
-                lines[idx] = ai_journal_clip( lines[idx], max_chars );
-                kept.push_back( idx );
-            }
-            result.truncated = true;
-            break;
-        }
-        kept.push_back( idx );
-        used_chars += add;
-    }
-    std::reverse( kept.begin(), kept.end() );
-    std::string text;
-    for( size_t i = 0; i < kept.size(); ++i ) {
-        if( i > 0 ) {
-            text += "\n";
-        }
-        text += lines[kept[i]];
-    }
-    result.formatted_text = std::move( text );
-    result.kept_count = static_cast<int>( kept.size() );
-    result.covered_min_turn = merged[kept.front()].first_turn;
-    result.covered_max_turn = merged[kept.back()].last_turn;
-    return result;
+    // head-chunk 返回的是独立采样结果，必须把窗口/原始条数/扫描回合元数据合并回去，
+    // 否则下游会把非空采样误判为「该时间段无游戏消息」。
+    return ai_journal_merge_sample_metadata(
+               ai_journal_select_head_chunks( lines, max_lines, max_chars ), result );
+}
+
+ai_journal_sample ai_journal_merge_sample_metadata( ai_journal_sample chunk,
+        const ai_journal_sample &meta )
+{
+    chunk.raw_in_range_count = meta.raw_in_range_count;
+    chunk.window_min_turn = meta.window_min_turn;
+    chunk.window_max_turn = meta.window_max_turn;
+    chunk.scanned_max_turn = meta.scanned_max_turn;
+    return chunk;
 }

@@ -2,7 +2,10 @@
 #ifndef CATA_SRC_AI_INTERNAL_H
 #define CATA_SRC_AI_INTERNAL_H
 
+#include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <string>
@@ -81,8 +84,19 @@ struct ai_summary_block {
     std::string slots;
     bool has_sections = false;
 };
+// 文件 mtime + size 联合快照：读-改-写窗口内检测玩家外部手改
+struct ai_file_stamp_snapshot {
+    bool mtime_valid = false;
+    std::filesystem::file_time_type mtime{};
+    std::uintmax_t size = 0;
+};
+bool ai_file_stamp_capture( const std::filesystem::path &path, ai_file_stamp_snapshot &out );
+bool ai_file_stamp_matches( const std::filesystem::path &path,
+                            const ai_file_stamp_snapshot &snap );
 void ai_file_stamp( const std::filesystem::path &path );
 bool ai_file_touched( const std::filesystem::path &path );
+bool ai_atomic_write( const std::filesystem::path &path,
+                      const std::function<void( std::ofstream & )> &write_body );
 bool ai_memory_save( npc &who, const std::vector<std::pair<std::string, std::string>> &hist );
 std::optional<std::vector<std::pair<std::string, std::string>>> ai_memory_load( npc &who );
 ai_summary_block ai_summary_block_of( const npc &who );
@@ -113,13 +127,16 @@ struct ai_journal_run_result {
     int prompt_tokens = 0;
     int completion_tokens = 0;
     std::string ui_text;
+    std::string skipped_covered_note; // 固定区间部分重叠时已跳过的已覆盖区间提示
 };
 ai_journal_run_result ai_journal_summarize( npc &who, int min_turn, int max_turn,
-        bool manual, int min_lines, dialogue_window *d_win = nullptr );
+        bool manual, int min_lines, dialogue_window *d_win = nullptr,
+        bool replace_overlapping = false );
 bool ai_journal_auto_check( npc &who, dialogue_window *d_win = nullptr );
 bool ai_journal_is_auto_checked();
 void ai_journal_mark_auto_checked( bool v = true );
 void ai_journal_reset_auto_checked();
+void ai_journal_log( const std::string &line );
 
 // ---- 自由聊天（ai_chat.cpp）----
 void do_free_chat( dialogue &d, dialogue_window &d_win );

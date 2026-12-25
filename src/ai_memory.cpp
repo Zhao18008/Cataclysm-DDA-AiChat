@@ -53,16 +53,20 @@ void ai_memory_log( const std::string &msg )
     }
 }
 
-// 记忆/摘要文件的 mtime 快照：进入对话时记录，写回前比较，判断玩家是否在游戏外改过文件。
+// 文件自上次记录快照以来是否变化（mtime 或大小变化；新增 size 维度避免同秒同 mtime 的手改漏检）。
 // key 为路径（u8string），值可为空（记录时文件不存在）。
-static std::map<std::string, std::optional<std::filesystem::file_time_type>> &ai_file_stamps()
+struct ai_file_stamp_state {
+    std::optional<std::filesystem::file_time_type> mtime;
+    std::uintmax_t size = 0;
+};
+
+static std::map<std::string, ai_file_stamp_state> &ai_file_stamps()
 {
-    static std::map<std::string, std::optional<std::filesystem::file_time_type>> stamps;
+    static std::map<std::string, ai_file_stamp_state> stamps;
     return stamps;
 }
 
-static std::optional<std::filesystem::file_time_type> ai_file_mtime(
-    const std::filesystem::path &path )
+static std::optional<ai_file_stamp_state> ai_file_stamp_state_of( const std::filesystem::path &path )
 {
     std::error_code ec;
     if( !std::filesystem::exists( path, ec ) ) {
@@ -72,10 +76,23 @@ static std::optional<std::filesystem::file_time_type> ai_file_mtime(
     if( ec ) {
         return std::nullopt;
     }
-    return t;
+    ai_file_stamp_state st;
+    st.mtime = t;
+    st.size = std::filesystem::file_size( path, ec );
+    if( ec ) {
+        return std::nullopt;
+    }
+    return st;
 }
 
-// 文件自上次记录快照以来是否变化（出现/消失/重写都会更新 mtime）
+static std::optional<std::filesystem::file_time_type> ai_file_mtime(
+    const std::filesystem::path &path )
+{
+    const auto st = ai_file_stamp_state_of( path );
+    return st ? st->mtime : std::nullopt;
+}
+
+// 文件自上次记录快照以来是否变化（出现/消失/重写都会更新 mtime/size）
 bool ai_file_touched( const std::filesystem::path &path )
 {
     const auto &stamps = ai_file_stamps();
@@ -83,12 +100,45 @@ bool ai_file_touched( const std::filesystem::path &path )
     if( it == stamps.end() ) {
         return false;
     }
-    return ai_file_mtime( path ) != it->second;
+    const auto cur = ai_file_stamp_state_of( path );
+    if( cur.has_value() != it->second.mtime.has_value() ) {
+        return true;
+    }
+    if( !cur.has_value() ) {
+        return false;
+    }
+    return cur->mtime != it->second.mtime || cur->size != it->second.size;
 }
 
 void ai_file_stamp( const std::filesystem::path &path )
 {
-    ai_file_stamps()[path.u8string()] = ai_file_mtime( path );
+    ai_file_stamps()[path.u8string()] = ai_file_stamp_state_of( path ).value_or( ai_file_stamp_state() );
+}
+
+bool ai_file_stamp_capture( const std::filesystem::path &path, ai_file_stamp_snapshot &out )
+{
+    const auto st = ai_file_stamp_state_of( path );
+    if( !st ) {
+        return false;
+    }
+    out.mtime_valid = st->mtime.has_value();
+    if( st->mtime.has_value() ) {
+        out.mtime = *st->mtime;
+    }
+    out.size = st->size;
+    return true;
+}
+
+bool ai_file_stamp_matches( const std::filesystem::path &path, const ai_file_stamp_snapshot &snap )
+{
+    const auto st = ai_file_stamp_state_of( path );
+    if( !st || st->mtime.has_value() != snap.mtime_valid ) {
+        return false;
+    }
+    if( snap.mtime_valid && *st->mtime != snap.mtime ) {
+        return false;
+    }
+    return st->size == snap.size;
 }
 
 // 把已写满的临时文件原子替换到正式路径：避免直接 trunc 覆盖中途崩溃留下 0 字节文件
@@ -115,8 +165,8 @@ static bool ai_replace_file_atomic( const std::filesystem::path &tmp,
 
 // 通用原子写盘：写同目录 <目标>.tmp，flush/close 并检查流状态后再原子 rename。
 // write_body 返回 false 表示流写入失败（如磁盘满）。
-static bool ai_atomic_write( const std::filesystem::path &path,
-                             const std::function<void( std::ofstream & )> &write_body )
+bool ai_atomic_write( const std::filesystem::path &path,
+                      const std::function<void( std::ofstream & )> &write_body )
 {
     std::error_code ec;
     if( !path.parent_path().empty() ) {

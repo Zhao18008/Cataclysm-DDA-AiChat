@@ -1079,18 +1079,41 @@ std::string build_current_clues( npc &who, const ai_proactive_task &task,
 std::string build_dynamic_prompt( npc &who, const ai_proactive_task &task,
                                   std::string *clue_cats_out = nullptr, int *clue_bytes_out = nullptr )
 {
-    int covered = 0;
-    const int last_sampled = ai_journal_load( who ).last_sampled_turn;
-    if( last_sampled > 0 ) {
-        covered = last_sampled;
-    }
+    const int now_turn = to_turn<int>( calendar::turn );
+    const ai_journal_load_result jlr = ai_journal_load_ex( who );
     // 1) 摘要兜底：covered 推进后更早的即时消息会被过滤，近期见闻可能稀疏，
-    // 补最多 <= 300 字符的近期过程总结（最稳定，放最前）
+    // 补最多 <= 300 字符的近期过程总结（保留完整块头，正文按中文标点收尾，避免腰斩）
+    // journal_recent 为空（0 条）时 covered 保持 0，确保 # 近期见闻 不被误隐藏。
     std::string recent_note;
-    if( covered > 0 ) {
-        const std::string recent = ai_journal_recent_text( who, 1, 300 );
-        if( !recent.empty() ) {
-            recent_note = truncate_chars( recent, 300 );
+    if( jlr.status == ai_journal_load_status::ok && !jlr.file.entries.empty() ) {
+        for( size_t i = jlr.file.entries.size(); i > 0; --i ) {
+            const ai_journal_entry &e = jlr.file.entries[i - 1];
+            // 回档过滤：未来块隐藏；0/0 旧/手改块保留
+            if( now_turn > 0 && ( e.start_turn > 0 || e.end_turn > 0 ) && e.start_turn > now_turn ) {
+                continue;
+            }
+            if( e.start_turn > 0 && e.end_turn > now_turn ) {
+                continue;
+            }
+            if( !e.header.empty() || !e.body.empty() ) {
+                recent_note = ai_journal_proactive_excerpt( e.header, e.body, 300 );
+                break;
+            }
+        }
+    }
+    int covered = 0;
+    if( !recent_note.empty() && jlr.status == ai_journal_load_status::ok ) {
+        const int last_sampled = jlr.file.last_sampled_turn;
+        bool has_valid_covered = false;
+        for( const ai_journal_entry &e : jlr.file.entries ) {
+            if( ( e.start_turn > 0 || e.end_turn > 0 ) && e.end_turn > 0 &&
+                    e.end_turn <= now_turn ) {
+                has_valid_covered = true;
+                break;
+            }
+        }
+        if( last_sampled > 0 && ( has_valid_covered || last_sampled <= now_turn ) ) {
+            covered = std::min( last_sampled, now_turn );
         }
     }
     // 2) 场景快照：按换行边界独立截断至 <= 1600 字符，避免半行截断
