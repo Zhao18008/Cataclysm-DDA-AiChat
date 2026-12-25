@@ -970,8 +970,13 @@ void options_manager::cOpt::setNext()
 
     } else if( sType == "string_input" ) {
         int iMenuTextLength = utf8_width( sMenuText.translated() );
+        // string_input_popup::create_window() 里 w_width = 输入框宽 + 标题宽 + 5；
+        // 超过 FULL_SCREEN_WIDTH 会把标题折行（中文长标题末字掉到下一行）。
+        // 上界给标题和边框留足空间，避免「主动发言模型名称」这类长标题错位。
+        const int iWidthLimit = std::max( 5, FULL_SCREEN_WIDTH - iMenuTextLength - 5 );
         string_input_popup()
-        .width( iMaxLength > 80 ? 80 : iMaxLength < iMenuTextLength ? iMenuTextLength : iMaxLength + 1 )
+        .width( std::min( iWidthLimit,
+                          iMaxLength > 80 ? 80 : iMaxLength < iMenuTextLength ? iMenuTextLength : iMaxLength + 1 ) )
         .title( sMenuText.translated() )
         .max_length( iMaxLength )
         .edit( sSet );

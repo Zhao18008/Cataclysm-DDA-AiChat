@@ -72,6 +72,8 @@ class string_input_popup // NOLINT(cata-xy)
         int _starty = 0;
         int _endx = 0;
         int _position = -1;
+        // Optional screen position of the popup window; (-1,-1) keeps the default centered position
+        point _custom_pos = point( -1, -1 );
         // in output (console) cells, not characters of the string!
         int shift = 0;
         int _hist_str_ind = 0;
@@ -156,6 +158,15 @@ class string_input_popup // NOLINT(cata-xy)
          */
         string_input_popup &width( int value ) {
             _width = value;
+            return *this;
+        }
+
+        /**
+         * Set the screen position (top-left corner) of the popup window.
+         * Negative coordinates fall back to the default centered position.
+         */
+        string_input_popup &position( const point &value ) {
+            _custom_pos = value;
             return *this;
         }
         /**

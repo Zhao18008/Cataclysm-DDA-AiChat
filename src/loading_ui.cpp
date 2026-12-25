@@ -95,18 +95,28 @@ static void update_state( const std::string &context, const std::string &step )
 
 #ifdef TILES
         std::vector<cata_path> imgs;
-        std::vector<mod_id> &active_mod_list = world_generator->active_world->active_mod_order;
-        for( mod_id &some_mod : active_mod_list ) {
-            // We haven't migrated mods yet
-            // TODO: Move mod migration before this function?
-            if( !some_mod.is_valid() ) {
-                continue;
+        // 优先读取游戏根目录下的 loading_img 文件夹（玩家自行放置，可随时替换）。
+        // 扩展名区分大小写，放图时用全小写；该目录为空时才退回各 mod 自带的 loading_images
+        const cata_path custom_dir = PATH_INFO::base_path() / "loading_img";
+        for( const char *ext : { ".png", ".jpg", ".jpeg", ".webp" } ) {
+            for( cata_path &img_path : get_files_from_path( ext, custom_dir, false, true ) ) {
+                imgs.emplace_back( img_path );
             }
-            const MOD_INFORMATION &mod = *some_mod;
-            for( const std::string &img_name : mod.loading_images ) {
-                // There may be more than one file matching the name, so we need to get all of them
-                for( cata_path &img_path : get_files_from_path( img_name, mod.path, true ) ) {
-                    imgs.emplace_back( img_path );
+        }
+        if( imgs.empty() ) {
+            std::vector<mod_id> &active_mod_list = world_generator->active_world->active_mod_order;
+            for( mod_id &some_mod : active_mod_list ) {
+                // We haven't migrated mods yet
+                // TODO: Move mod migration before this function?
+                if( !some_mod.is_valid() ) {
+                    continue;
+                }
+                const MOD_INFORMATION &mod = *some_mod;
+                for( const std::string &img_name : mod.loading_images ) {
+                    // There may be more than one file matching the name, so we need to get all of them
+                    for( cata_path &img_path : get_files_from_path( img_name, mod.path, true ) ) {
+                        imgs.emplace_back( img_path );
+                    }
                 }
             }
         }

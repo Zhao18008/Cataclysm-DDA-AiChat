@@ -91,8 +91,14 @@ void string_input_popup::create_window()
     }
     _endx = w_width - 3;
 
-    const int w_y = ( TERMY - w_height ) / 2;
-    const int w_x = std::max( ( TERMX - w_width ) / 2, 0 );
+    int w_y = ( TERMY - w_height ) / 2;
+    int w_x = std::max( ( TERMX - w_width ) / 2, 0 );
+    if( _custom_pos.x >= 0 ) {
+        w_x = std::clamp( _custom_pos.x, 0, std::max( 0, TERMX - w_width ) );
+    }
+    if( _custom_pos.y >= 0 ) {
+        w_y = std::clamp( _custom_pos.y, 0, std::max( 0, TERMY - w_height ) );
+    }
     _starty = title_height;
     w_full = catacurses::newwin( w_height, w_width, point( w_x, w_y ) );
     if( !_description.empty() ) {

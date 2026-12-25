@@ -2837,6 +2837,17 @@ const itype *Item_factory::find_template( const itype_id &id ) const
                             making_id.obj().description );
     }
 
+    // 旧 id 已被 migration 迁移：静默返回替换后的真实定义，避免 Missing 报错
+    const auto mig = migrations.find( id );
+    if( mig != migrations.end() ) {
+        for( const migration &m : mig->second ) {
+            if( m.from_variant ) {
+                continue;
+            }
+            return find_template( m.replace );
+        }
+    }
+
     debugmsg( "Missing item definition: %s", id.c_str() );
     return add_runtime( id, no_translation( string_format( "undefined-%s", id.c_str() ) ),
                         no_translation( string_format( "Missing item definition for %s.", id.c_str() ) ) );
