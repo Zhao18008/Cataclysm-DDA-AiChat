@@ -42,6 +42,7 @@ extern const char *const OPT_RECENT_MESSAGES;      // AI近期见闻条数
 extern const char *const OPT_GENERATE_PORTRAIT;    // AI生成NPC立绘
 extern const char *const OPT_PORTRAIT_DRIVE_MODE;  // 对话立绘驱动模式
 extern const char *const OPT_PORTRAIT_BADGE;       // 对话立绘来源角标
+extern const char *const OPT_EXPRESSION_HISTORY;   // AI表情历史注入条数
 extern const char *const OPT_SHOW_SPECIAL_NPC_IMAGE; // 显示特殊NPC的图片（interface 页）
 extern const char *const OPT_MULTI_EXPRESSION;     // NPC多表情立绘（interface 页）
 

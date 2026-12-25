@@ -798,6 +798,10 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
                 ai_memory_load( *who ) ) {
             hist = std::move( *from_file );
             memory_cleared = hist.empty();
+            if( memory_cleared ) {
+                // 玩家主动清空外置记忆文件：同步清空表情历史，避免引用已被遗忘轮次的表情
+                who->ai.ai_expression_history.clear();
+            }
         }
         // 文件头游标/计数同步进内存：保证每轮写回时头不被存档旧值覆盖
         {
@@ -948,7 +952,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         }
 
         // 动态段按「慢变在前 → 每轮变化在后」重排，最大化前缀缓存命中：
-        // # 长期摘要 → # 近期经历摘要 → 场景快照 → 按需 lookup_* → 物品状态标签释义 → # 你刚才主动说过
+        // # 长期摘要 → # 近期经历摘要 → 场景快照 → 按需 lookup_* → 物品状态标签释义 → # 你刚才主动说过 → # 近期表情记录
         // 分层长期记忆注入（无实质内容则不注入）：最慢变，放最前
         if( ai_slots_has_content( who->ai.ai_chat_slots ) ) {
             dynamic_prompt += "\n# 长期摘要（结构化，较早发生，供回忆）\n" + who->ai.ai_chat_slots + "\n";
@@ -1022,6 +1026,8 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             dynamic_prompt += "\n# 你刚才主动说过（仅供参考衔接，未写入正式记录）\n" +
                               proactive_recent + "\n";
         }
+        // 近期表情历史：每轮可能变化，放在动态段最末（紧贴本轮 user），不进静态 system 保持前缀缓存稳定
+        dynamic_prompt += ai_expression_history_section( *who );
 
         // 旧格式历史（无「[第N日 HH:MM]」前缀）时间不可知，会把旧对话误当刚刚发生，丢弃
         // 丢弃条数记下来写进日志，否则「读档 N 条」与「注入 4 / 共 M 条」之间看不出中间少了什么
@@ -1456,6 +1462,9 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             // 压缩不在这里做：它要等对话结束，否则每句话后都要多等一次网络请求
             ai_memory_save( *who, hist );
             ai_file_stamp( mem_path );
+            // 回复正式写入历史后才记录本轮落点表情：取消/HTTP 失败/空回复均在上面分支 return/continue/回滚，
+            // 不污染表情历史；模型未给有效标签时 ai_record_expression_choice 内部按槽号校验忽略
+            ai_record_expression_choice( *who, expression_label, "对话：" + player_input );
         } else {
             // 空回复不写入历史，快照基线一并回滚
             restore_scene_baseline();

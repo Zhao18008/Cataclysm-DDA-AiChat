@@ -228,6 +228,10 @@ void options_manager::add_options_ai()
          to_translation( "开启时在对话窗左上角表情名旁附加 [AI] / [手动] / [士气] 标记；关闭时只显示纯表情名。" ),
          false );
 
+    add( "AI表情历史注入条数", "ai", to_translation( "AI表情历史注入条数" ),
+         to_translation( "在动态提示词中注入最近几次 AI 实际选用的立绘表情及场景短提示，让 AI 在相近场景避免连续重复同一表情。随存档保存，读档/切档自动跟随对应存档快照；0 为不注入。" ),
+         0, 12, 6 );
+
     add_empty_line();
 
     // ===== AI 主动发言（L1 消息日志版）=====

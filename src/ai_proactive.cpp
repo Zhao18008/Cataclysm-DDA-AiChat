@@ -1074,7 +1074,7 @@ std::string build_current_clues( npc &who, const ai_proactive_task &task,
 }
 
 // 动态段：按「慢变在前 → 中频居中 → 每轮动态在后」重排，最大化前缀缓存命中：
-// 摘要兜底 → 场景快照（按换行边界截断 <= 1600）→ 此刻线索（独立预算 <= 450）→ 当前触发事件（最末）
+// 摘要兜底 → 场景快照（按换行边界截断 <= 1600）→ 此刻线索（独立预算 <= 450）→ 近期表情记录 → 当前触发事件（最末）
 // 只读场景快照（update_baseline=false，不改 ai_last_* 基线）
 std::string build_dynamic_prompt( npc &who, const ai_proactive_task &task,
                                   std::string *clue_cats_out = nullptr, int *clue_bytes_out = nullptr )
@@ -1122,6 +1122,8 @@ std::string build_dynamic_prompt( npc &who, const ai_proactive_task &task,
         dyn += "\n";
         dyn += clues;
     }
+    // 3.5) 近期表情记录：放在触发事件之前，既贴近本轮决策又不挤占「触发事件紧贴 user」的位置
+    dyn += ai_expression_history_section( who );
     // 4) 当前触发事件放在最末，紧贴 [user]，让模型注意力落在本轮变化上
     dyn += "\n# 当前触发事件\n- " + task.trigger_summary + "\n";
     if( !task.danger_hint.empty() ) {
@@ -1496,6 +1498,9 @@ void ai_proactive_poll()
         const std::string portrait_key = who->ai.portrait_id.empty()
                                          ? who->get_name() : who->ai.portrait_id;
 #if defined( TILES )
+        // 目前主动发言提示条的胸像表情只有固定的 toast.png 一张（不分情绪槽位）：
+        // 只要角色目录下有 toast.png，toast_get_texture 就恒优先返回它；
+        // 下面解析出的 expression_slot 仅在缺 toast.png 回退到表情槽/单图时才参与取图。
         if( !expression_label.empty() ) {
             expression_slot = find_character_expression_slot_by_label( portrait_key,
                               expression_label );
@@ -1518,6 +1523,9 @@ void ai_proactive_poll()
         }
         // 1) 瞬态缓冲（最多 3 条，不写 ai_chat_history / ai_memory）
         remember_line( task.npc_id.get_value(), task.trigger_kind, reply );
+        // 记录主动发言的落点表情供后续防重复参考：已通过 save_identity / NPC 有效性 / 非空回复校验，
+        // 随 who->ai 写进当前存档快照，不写进正式对话历史；解析不出有效表情标签时内部自动忽略
+        ai_record_expression_choice( *who, expression_label, "主动：" + task.trigger_summary );
         // 2) 展示方式分流：0 仅消息栏 / 1 仅提示条（非 TILES 自动回退消息栏）/ 2 提示条 + 消息栏留底
         const int toast_mode = std::clamp( ai_cfg::get_int( ai_cfg::OPT_TOAST_MODE ), 0, 2 );
         bool emit_toast = false;

@@ -37,6 +37,25 @@ void ai_npc_state::deserialize( const JsonObject &data )
     data.read( "ai_last_player_wounded_parts", ai_last_player_wounded_parts );
     data.read( "ai_last_talk_turn", ai_last_talk_turn );
     data.read( "ai_last_scene_turn", ai_last_scene_turn );
+    // 先清空再读：旧档缺 ai_expression_history 键（或复用实例反序列化）时绝不残留旧快照数据
+    ai_expression_history.clear();
+    if( data.has_array( "ai_expression_history" ) ) {
+        for( JsonObject jo : data.get_array( "ai_expression_history" ) ) {
+            ai_expression_entry e;
+            jo.read( "turn", e.turn );
+            jo.read( "label", e.label );
+            jo.read( "context", e.context );
+            if( !e.label.empty() && e.turn >= 0 ) {
+                ai_expression_history.push_back( std::move( e ) );
+            }
+        }
+        if( ai_expression_history.size() > AI_EXPRESSION_HISTORY_STORE_MAX ) {
+            ai_expression_history.erase(
+                ai_expression_history.begin(),
+                ai_expression_history.begin() +
+                ( ai_expression_history.size() - AI_EXPRESSION_HISTORY_STORE_MAX ) );
+        }
+    }
     std::string npc_name;
     data.read( "name", npc_name );
     // 调试标识：读档时若有 NPC 恢复了对话历史，写入 AI 日志，便于确认跨存档持久化生效
@@ -94,4 +113,16 @@ void ai_npc_state::serialize( JsonOut &json ) const
     json.member( "ai_last_player_wounded_parts", ai_last_player_wounded_parts );
     json.member( "ai_last_talk_turn", ai_last_talk_turn );
     json.member( "ai_last_scene_turn", ai_last_scene_turn );
+    if( !ai_expression_history.empty() ) {
+        json.member( "ai_expression_history" );
+        json.start_array();
+        for( const ai_expression_entry &e : ai_expression_history ) {
+            json.start_object();
+            json.member( "turn", e.turn );
+            json.member( "label", e.label );
+            json.member( "context", e.context );
+            json.end_object();
+        }
+        json.end_array();
+    }
 }

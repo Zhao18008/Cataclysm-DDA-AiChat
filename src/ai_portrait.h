@@ -67,8 +67,16 @@ int match_expression_morale( const std::string &name, const npc &who );
 std::string get_npc_dynamic_picture_path( int npc_id );
 
 // ---- 立绘表情驱动（AI 情绪标签）----
-// 表情提示词段落：仅当驱动模式=1 且该角色有可用标签时注入 system 末尾。
+// 表情提示词段落：仅当驱动模式=1 且该角色有可用标签时注入静态 system 末尾（保持字节稳定命中缓存）。
 std::string ai_expression_prompt_section( const std::string &portrait_key );
+// 记录一次 AI 实际落点表情：仅当驱动模式=1 且 label 能命中该角色真实表情槽时写入 who.ai；
+// 标签规范化为 manifest/文件名对应标签，context_hint 压成单行并限长。自由对话在回复成功写入
+// 历史后调用；主动发言在 save_identity 与 NPC 有效性校验通过后调用。
+void ai_record_expression_choice( npc &who, const std::string &label,
+                                  const std::string &context_hint );
+// 生成「近期表情记录」动态提示词段（无数据/模式关闭/注入条数=0/非 TILES 返回空串）。
+// 只读 npc.ai，过滤 turn 晚于当前回合（时间倒流）以及当前立绘包已不存在的标签。
+std::string ai_expression_history_section( const npc &who );
 // 角标拼装：受选项控制；source 取 "AI" / "手动" / "士气"。
 std::string format_expression_badge( const std::string &label, const std::string &source );
 // 刷新侧栏士气：显示 morale_word 档位描述与颜色；who == nullptr 时清空。

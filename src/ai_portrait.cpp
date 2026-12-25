@@ -15,6 +15,7 @@
 #include "ai_cfg.h"
 #include "ai_context.h"
 #include "ai_proactive.h"
+#include "calendar.h"
 #include "cata_path.h"
 #include "cata_utility.h"
 #include "catacharset.h"
@@ -33,6 +34,7 @@
 #include "path_info.h"
 #include "point.h"
 #include "rng.h"
+#include "string_formatter.h"
 #include "translations.h"
 #include "ui_manager.h"
 #include "worldfactory.h"
@@ -599,6 +601,9 @@ long long toast_now_ms()
                std::chrono::steady_clock::now().time_since_epoch() ).count();
 }
 
+// 注意：目前主动发言提示条的胸像表情只有 toast.png 这一张（固定图，不区分情绪槽位）。
+// 只要存在 toast.png 就始终返回它（第 1 步即 return），传入的 slot 不会切换胸像表情；
+// slot 只在无 toast.png 时作为回退候选参与第 2 步取表情槽图。
 SDL_Texture *toast_get_texture( const std::string &portrait_key, int slot )
 {
     if( portrait_key.empty() ) {
@@ -1091,6 +1096,119 @@ std::string ai_expression_prompt_section( const std::string &portrait_key )
            "- **最后一行**：匹配本轮**台词收尾时的落点情绪**。\n"
            "- 表情名必须从以下列表原样挑选（根据语义与情绪选择）：" + list + "。\n"
            "- 正文中间不要穿插、提及或解释该标签。\n";
+}
+
+void ai_record_expression_choice( npc &who, const std::string &label,
+                                  const std::string &context_hint )
+{
+    if( ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE ) != 1 || label.empty() ) {
+        return;
+    }
+    const std::string portrait_key = who.ai.portrait_id.empty()
+                                     ? who.get_name() : who.ai.portrait_id;
+    // 只记录能命中真实表情槽的标签：幻觉标签 / 未命中槽位的不进历史，非 TILES 下槽号恒 -1 自然不记
+    const int slot = find_character_expression_slot_by_label( portrait_key, label );
+    if( slot < 0 ) {
+        return;
+    }
+    const std::string canon_label = get_character_expression_label( portrait_key, slot );
+    const std::string &out_label = canon_label.empty() ? label : canon_label;
+
+    // 场景短提示压成单行（合并换行/制表/连续空格）并限长 24 个 UTF-8 字符，保证每条记录单行输出
+    std::string flat;
+    bool pending_space = false;
+    for( char c : context_hint ) {
+        if( c == ' ' || c == '\t' || c == '\r' || c == '\n' ) {
+            pending_space = !flat.empty();
+            continue;
+        }
+        if( pending_space ) {
+            flat.push_back( ' ' );
+            pending_space = false;
+        }
+        flat.push_back( c );
+    }
+    size_t chars = 0;
+    size_t cut_pos = std::string::npos;
+    for( size_t i = 0; i < flat.size(); ++i ) {
+        if( ( static_cast<unsigned char>( flat[i] ) & 0xC0 ) != 0x80 ) {
+            if( chars == 24 ) {
+                cut_pos = i;
+                break;
+            }
+            ++chars;
+        }
+    }
+    if( cut_pos != std::string::npos ) {
+        flat = flat.substr( 0, cut_pos ) + "…";
+    }
+
+    const int now_turn = to_turn<int>( calendar::turn );
+    std::vector<ai_expression_entry> &hist = who.ai.ai_expression_history;
+    // 时间倒流（如调试跳时间）后，清掉晚于当前时刻的旧记录再追加新选择
+    hist.erase( std::remove_if( hist.begin(), hist.end(),
+                                [now_turn]( const ai_expression_entry &e ) {
+                                    return e.turn > now_turn;
+                                } ), hist.end() );
+    ai_expression_entry entry;
+    entry.turn = now_turn;
+    entry.label = out_label;
+    entry.context = flat;
+    hist.push_back( std::move( entry ) );
+    if( hist.size() > AI_EXPRESSION_HISTORY_STORE_MAX ) {
+        hist.erase( hist.begin(),
+                    hist.begin() + ( hist.size() - AI_EXPRESSION_HISTORY_STORE_MAX ) );
+    }
+}
+
+std::string ai_expression_history_section( const npc &who )
+{
+    if( ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE ) != 1 ) {
+        return std::string();
+    }
+    const int max_inject = std::clamp( ai_cfg::get_int( ai_cfg::OPT_EXPRESSION_HISTORY ),
+                                       0, static_cast<int>( AI_EXPRESSION_HISTORY_STORE_MAX ) );
+    if( max_inject <= 0 || who.ai.ai_expression_history.empty() ) {
+        return std::string();
+    }
+    const std::string portrait_key = who.ai.portrait_id.empty()
+                                     ? who.get_name() : who.ai.portrait_id;
+    const std::vector<std::string> labels = get_character_expression_labels( portrait_key );
+    if( labels.empty() ) {
+        return std::string();
+    }
+    const int now_turn = to_turn<int>( calendar::turn );
+    // 从尾部往前挑 max_inject 条：剔除晚于当前回合（读档/跳时间倒流）与当前立绘包已不存在的标签
+    std::vector<const ai_expression_entry *> picked;
+    for( auto it = who.ai.ai_expression_history.rbegin();
+         it != who.ai.ai_expression_history.rend() && picked.size() < static_cast<size_t>( max_inject );
+         ++it ) {
+        if( it->turn < 0 || it->turn > now_turn ) {
+            continue;
+        }
+        if( std::find( labels.begin(), labels.end(), it->label ) == labels.end() ) {
+            continue;
+        }
+        picked.push_back( &*it );
+    }
+    if( picked.empty() ) {
+        return std::string();
+    }
+    std::reverse( picked.begin(), picked.end() );
+
+    std::string out = "\n# 近期表情记录（你最近实际选用的立绘表情）\n";
+    for( const ai_expression_entry *e : picked ) {
+        const time_point tp = time_point::from_turn( e->turn );
+        out += "- " + string_format( "%02d:%02d", hour_of_day<int>( tp ), minute_of_hour<int>( tp ) ) +
+               " " + e->label;
+        if( !e->context.empty() ) {
+            out += "（" + e->context + "）";
+        }
+        out += "\n";
+    }
+    out += "参考方式：按时间先后排列。当前场景或情绪与之前接近时，优先选同样贴切但近期少用或未用过的表情，"
+           "避免连续重复同一个；若当下情绪强烈、非它不可，仍可选它。\n";
+    return out;
 }
 
 // 角标拼装：受选项控制；source 取 "AI" / "手动" / "士气"。
