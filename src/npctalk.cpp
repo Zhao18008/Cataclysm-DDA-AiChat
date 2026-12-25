@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <list>
 #include <map>
@@ -127,6 +128,9 @@
 #include "pocket_type.h"
 #include "point.h"
 #include "popup.h"
+#if 1 // HACK: Hack to prevent reordering of #include "platform_win.h" by IWYU
+#include "platform_win.h"
+#endif
 #include "proficiency.h"
 #include "ranged.h"
 #include "recipe.h"
@@ -652,6 +656,118 @@ static void ai_file_stamp( const std::filesystem::path &path )
     ai_file_stamps()[path.u8string()] = ai_file_mtime( path );
 }
 
+// 把已写满的临时文件原子替换到正式路径：避免直接 trunc 覆盖中途崩溃留下 0 字节文件
+// （契约中 0 字节文件等于玩家主动清空记忆）。
+static bool ai_replace_file_atomic( const std::filesystem::path &tmp,
+                                    const std::filesystem::path &target )
+{
+#if defined(_WIN32)
+    if( ::MoveFileExW( tmp.c_str(), target.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH ) != 0 ) {
+        return true;
+    }
+#else
+    std::error_code ec;
+    std::filesystem::rename( tmp, target, ec );
+    if( !ec ) {
+        return true;
+    }
+#endif
+    std::error_code rm_ec;
+    std::filesystem::remove( tmp, rm_ec );
+    return false;
+}
+
+// 通用原子写盘：写同目录 <目标>.tmp，flush/close 并检查流状态后再原子 rename。
+// write_body 返回 false 表示流写入失败（如磁盘满）。
+static bool ai_atomic_write( const std::filesystem::path &path,
+                             const std::function<void( std::ofstream & )> &write_body )
+{
+    std::error_code ec;
+    if( !path.parent_path().empty() ) {
+        std::filesystem::create_directories( path.parent_path(), ec );
+    }
+    const std::filesystem::path tmp = path.parent_path() /
+                                      std::filesystem::u8path( path.filename().u8string() + ".tmp" );
+    {
+        std::ofstream out( tmp, std::ios::binary | std::ios::trunc );
+        if( !out.is_open() ) {
+            return false;
+        }
+        write_body( out );
+        out.flush();
+        if( !out.good() ) {
+            out.close();
+            std::filesystem::remove( tmp, ec );
+            return false;
+        }
+        out.close();
+        if( out.fail() ) {
+            std::filesystem::remove( tmp, ec );
+            return false;
+        }
+    }
+    if( !ai_replace_file_atomic( tmp, path ) ) {
+        ai_memory_log( "原子替换文件失败：" + path.u8string() );
+        return false;
+    }
+    ai_file_stamp( path );
+    return true;
+}
+
+// 双文件原子写：先把两份内容各自完整落盘到 .tmp，再按顺序替换。
+// 顺序约定：先写「内容方」（如摘要文件），再写「索引方」（如带压缩游标的记忆文件）。
+// 崩溃时宁可是「新内容 + 旧索引」（原文全在游标后、不丢上下文、可重压缩），
+// 也不能是「新索引 + 旧内容」（游标已推走但摘要没更新，游标前原文永久跳过注入）。
+static bool ai_atomic_write_pair( const std::filesystem::path &content_path,
+                                  const std::function<void( std::ofstream & )> &write_content,
+                                  const std::filesystem::path &index_path,
+                                  const std::function<void( std::ofstream & )> &write_index )
+{
+    std::error_code ec;
+    if( !content_path.parent_path().empty() ) {
+        std::filesystem::create_directories( content_path.parent_path(), ec );
+    }
+    const auto tmp_of = []( const std::filesystem::path &p ) {
+        return p.parent_path() / std::filesystem::u8path( p.filename().u8string() + ".tmp" );
+    };
+    const std::filesystem::path c_tmp = tmp_of( content_path );
+    const std::filesystem::path i_tmp = tmp_of( index_path );
+    auto write_one = []( const std::filesystem::path &tmp,
+                         const std::function<void( std::ofstream & )> &body ) -> bool {
+        std::ofstream out( tmp, std::ios::binary | std::ios::trunc );
+        if( !out.is_open() ) {
+            return false;
+        }
+        body( out );
+        out.flush();
+        if( !out.good() ) {
+            out.close();
+            return false;
+        }
+        out.close();
+        return !out.fail();
+    };
+    if( !write_one( c_tmp, write_content ) || !write_one( i_tmp, write_index ) ) {
+        std::filesystem::remove( c_tmp, ec );
+        std::filesystem::remove( i_tmp, ec );
+        return false;
+    }
+    // 先替换内容方；若此步失败清理两个 tmp，正式文件原样未动
+    if( !ai_replace_file_atomic( c_tmp, content_path ) ) {
+        std::filesystem::remove( i_tmp, ec );
+        return false;
+    }
+    ai_file_stamp( content_path );
+    // 再替换索引方；若此步失败只清理 tmp（content_path 已为新内容，游标仍为旧值，不会丢上下文）
+    if( !ai_replace_file_atomic( i_tmp, index_path ) ) {
+        ai_memory_log( "原子替换索引文件失败（内容已更新，游标保持原值）：" + index_path.u8string() );
+        return false;
+    }
+    ai_file_stamp( index_path );
+    return true;
+}
+
 // 名字 -> 可用作文件名的字符串（替换 Windows 非法字符；保留 UTF-8 多字节）
 std::string ai_memory_sanitize( const std::string &name )
 {
@@ -886,18 +1002,10 @@ static ai_memory_meta ai_memory_meta_load( npc &who )
 // 返回值表示是否真的落盘。cursor 由调用方给出（常规保存沿用 who 现值，压缩成功后推进）。
 // 路径版写入：后台压缩任务没有 npc& 可用，只带提交时快照的路径/名字/ID。
 // 与 ai_memory_save_impl 共用同一份格式，保证前台/后台写出的文件完全一致。
-static bool ai_memory_write_path( const std::filesystem::path &path,
-                                  const std::string &npc_name, int npc_id,
+static void ai_memory_write_body( std::ofstream &out, const std::string &npc_name, int npc_id,
                                   const std::vector<std::pair<std::string, std::string>> &hist,
                                   std::size_t cursor )
 {
-    std::error_code ec;
-    std::filesystem::create_directories( path.parent_path(), ec );
-    std::ofstream out( path, std::ios::binary | std::ios::trunc );
-    if( !out.is_open() ) {
-        ai_memory_log( "写入失败（可能被其他程序占用），本轮记忆仅保存在存档内：" + path.u8string() );
-        return false;
-    }
     out << "# AI 对话记忆：" << npc_name
         << "（NPC ID " << npc_id << "）\n";
     // 唯一元信息：游标 = 已并入摘要的条数，注入时用于锚定起点
@@ -945,8 +1053,20 @@ static bool ai_memory_write_path( const std::filesystem::path &path,
     if( safe_cursor > 0 && safe_cursor >= hist.size() ) {
         out << "# ===== 以上 " << hist.size() << " 条全部已并入摘要（压缩分界）=====\n";
     }
-    // 磁盘写满等情况 is_open 是成功的，只有流状态能反映出来
-    return out.good();
+}
+
+static bool ai_memory_write_path( const std::filesystem::path &path,
+                                  const std::string &npc_name, int npc_id,
+                                  const std::vector<std::pair<std::string, std::string>> &hist,
+                                  std::size_t cursor )
+{
+    const bool ok = ai_atomic_write( path, [&]( std::ofstream & out ) {
+        ai_memory_write_body( out, npc_name, npc_id, hist, cursor );
+    } );
+    if( !ok ) {
+        ai_memory_log( "写入失败（可能被其他程序占用），本轮记忆仅保存在存档内：" + path.u8string() );
+    }
+    return ok;
 }
 
 static bool ai_memory_save_impl( npc &who,
@@ -1121,24 +1241,28 @@ std::vector<std::string> ai_proactive_unresolved_topics( npc &who )
 }
 
 // 把摘要写回文件（覆盖）：只写【摘要槽位】一段。路径版供后台压缩任务复用。
-static bool ai_summary_write_path( const std::filesystem::path &path,
-                                   const std::string &npc_name, int npc_id,
-                                   const ai_summary_block &blk )
+static void ai_summary_write_body( std::ofstream &out, const std::string &npc_name,
+                                   int npc_id, const ai_summary_block &blk )
 {
-    std::error_code ec;
-    std::filesystem::create_directories( path.parent_path(), ec );
-    std::ofstream out( path, std::ios::binary | std::ios::trunc );
-    if( !out.is_open() ) {
-        ai_memory_log( "摘要写入失败（可能被其他程序占用），仅保存在存档内：" + path.u8string() );
-        return false;
-    }
     out << "# AI 对话摘要：" << npc_name
         << "（NPC ID " << npc_id << "）\n";
     out << "# 可直接编辑：只有【摘要槽位】一段，# 开头为注释；删空即清空\n\n";
     if( blk.has_sections && !blk.slots.empty() ) {
         out << "【摘要槽位】\n" << blk.slots << "\n";
     }
-    return out.good();
+}
+
+static bool ai_summary_write_path( const std::filesystem::path &path,
+                                   const std::string &npc_name, int npc_id,
+                                   const ai_summary_block &blk )
+{
+    const bool ok = ai_atomic_write( path, [&]( std::ofstream & out ) {
+        ai_summary_write_body( out, npc_name, npc_id, blk );
+    } );
+    if( !ok ) {
+        ai_memory_log( "摘要写入失败（可能被其他程序占用），仅保存在存档内：" + path.u8string() );
+    }
+    return ok;
 }
 
 static bool ai_summary_save( npc &who, const ai_summary_block &blk )
@@ -1568,6 +1692,9 @@ struct ai_bg_compress_task {
     std::string npc_name;
     std::string mem_path;        // ai_memory_file 快照（u8string）
     std::string summary_path;    // ai_summary_file 快照（u8string）
+    // 提交时的两个文件 mtime：落盘前比对，若外部/玩家改过则放弃本轮落盘不覆盖
+    std::optional<std::filesystem::file_time_type> mem_mtime;
+    std::optional<std::filesystem::file_time_type> summary_mtime;
     std::vector<std::pair<std::string, std::string>> hist;   // 提交时的完整历史副本
     std::size_t end = 0;         // 目标压缩游标
     std::string model;
@@ -1951,17 +2078,28 @@ static void ai_bg_finish_task( ai_bg_compress_task &task )
                 << "（共 " << ( p_tok + c_tok ) << "）\n";
         }
     }
+    const std::filesystem::path mem_path = std::filesystem::u8path( task.mem_path );
+    const std::filesystem::path summary_path = std::filesystem::u8path( task.summary_path );
+    // 落盘前检查：后台请求期间玩家或外部改过记忆/摘要文件则放弃本轮，不覆盖外部修改
+    if( ai_file_mtime( mem_path ) != task.mem_mtime ||
+        ai_file_mtime( summary_path ) != task.summary_mtime ) {
+        ai_memory_log( "[后台压缩] 记忆或摘要文件在后台请求期间被外部修改，放弃本轮落盘（游标未推进）：" +
+                       mem_path.u8string() );
+        return;
+    }
     ai_summary_block new_blk;
     new_blk.slots = new_slots;
     new_blk.has_sections = true;
-    if( !ai_summary_write_path( std::filesystem::u8path( task.summary_path ),
-                                task.npc_name, task.npc_id, new_blk ) ) {
-        ai_memory_log( "[后台压缩] 摘要写盘失败，游标未推进" );
-        return;
-    }
-    if( !ai_memory_write_path( std::filesystem::u8path( task.mem_path ),
-                               task.npc_name, task.npc_id, task.hist, task.end ) ) {
-        ai_memory_log( "[后台压缩] 历史写盘失败，本轮放弃" );
+    // 双文件原子写：两份 .tmp 写完整后，先替换摘要再替换带新游标的记忆文件
+    const bool wrote = ai_atomic_write_pair( summary_path,
+    [&]( std::ofstream & out ) {
+        ai_summary_write_body( out, task.npc_name, task.npc_id, new_blk );
+    }, mem_path,
+    [&]( std::ofstream & out ) {
+        ai_memory_write_body( out, task.npc_name, task.npc_id, task.hist, task.end );
+    } );
+    if( !wrote ) {
+        ai_memory_log( "[后台压缩] 摘要/历史原子写盘未全部完成，游标保持磁盘原值，本轮结束" );
         return;
     }
     // 同步内存：仅当存档未变、NPC 仍能按 ID 找到且名字/路径一致
@@ -2331,6 +2469,8 @@ static std::string ai_compress_if_needed( npc &who, bool manual, dialogue_window
         task.npc_name = npc_name;
         task.mem_path = ai_memory_file( who ).u8string();
         task.summary_path = ai_summary_file( who ).u8string();
+        task.mem_mtime = ai_file_mtime( std::filesystem::u8path( task.mem_path ) );
+        task.summary_mtime = ai_file_mtime( std::filesystem::u8path( task.summary_path ) );
         task.hist = hist;
         task.end = end;
         task.model = compress_cfg.model;
@@ -2410,16 +2550,20 @@ static std::string ai_compress_if_needed( npc &who, bool manual, dialogue_window
     new_blk.slots = new_slots;
     new_blk.has_sections = true;
 
-    // 先落盘（摘要 + 记忆文件头游标），成功后再改内存；历史全量保留，不截断
-    if( !ai_summary_save( who, new_blk ) ) {
-        return manual ? "整理失败：摘要写盘失败，记忆保持原样。" : "";
-    }
-    if( !ai_memory_save_impl( who, hist, end ) ) {
+    // 先落盘（摘要 + 记忆文件头游标，两份 .tmp 写完后先摘要后记忆文件原子替换），成功后再改内存
+    const bool wrote_pair = ai_atomic_write_pair( ai_summary_file( who ),
+    [&]( std::ofstream & out ) {
+        ai_summary_write_body( out, who.get_name(), who.getID().get_value(), new_blk );
+    }, ai_memory_file( who ),
+    [&]( std::ofstream & out ) {
+        ai_memory_write_body( out, who.get_name(), who.getID().get_value(), hist, end );
+    } );
+    if( !wrote_pair ) {
         std::ofstream log( ai_chat_log_path(), std::ios::app );
         if( log.is_open() ) {
-            log << "[压缩] 历史写盘失败，本轮放弃（摘要与历史均保持原样）\n";
+            log << "[压缩] 摘要/历史原子写盘未完成，游标保持磁盘原值，本轮结束\n";
         }
-        return manual ? "整理失败：历史写盘失败（可能被其他程序占用），本轮放弃。" : "";
+        return manual ? "整理失败：记忆写盘失败（可能被其他程序占用），本轮放弃。" : "";
     }
     who.ai_chat_slots = new_blk.slots;
     who.ai_chat_cursor = end;
