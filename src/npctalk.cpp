@@ -1698,7 +1698,11 @@ void avatar::talk_to( std::unique_ptr<talker> talk_with, bool radio_contact,
         }
         if( next.id == "TALK_DONE" || d.topic_stack.empty() ) {
             npc *npc_actor = d.actor( true )->get_npc();
-            if( npc_actor ) {
+            // 对话中已敌对/逃跑/胁迫（如情绪系统翻脸或 TIMEOUT 泵送后返回 TALK_DONE）时
+            // 不再说日常告别语，避免翻脸旁白刚出就冒出「再见／回头见」自相矛盾。
+            const npc_attitude bye_att = npc_actor != nullptr ? npc_actor->get_attitude() : NPCATT_NULL;
+            if( npc_actor != nullptr && !npc_actor->is_enemy() && bye_att != NPCATT_MUG &&
+                bye_att != NPCATT_WAIT_FOR_LEAVE ) {
                 if( npc_actor->myclass->bye_message_override.empty() ) {
                     d.actor( true )->say( npc_actor->chat_snippets().snip_bye.translated() );
                 } else {
@@ -3110,7 +3114,8 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
                 if( ai_hooks::handle_dialogue_action( action, *this, d_win ) ) {
                     // 自由对话期间（含输入框 idle_cb 等待期）翻脸/逃跑时直接结束整场对话回主地图，
                     // 不 continue 回普通话题菜单；与 talk_effect_t::apply 在 8077 行返回 TALK_DONE 同源，
-                    // 由 avatar::talk_to 主循环（1699-1712 行）识别 TALK_DONE 置 d.done = true 并输出告别语。
+                    // 由 avatar::talk_to 主循环（1699-1712 行）识别 TALK_DONE 置 d.done = true；
+                    // 已敌对/逃跑/胁迫时该出口跳过日常告别语（见 1701-1705 行守卫）。
                     if( action == "AI_FREE_CHAT" ) {
                         npc *chat_npc = actor( true )->get_npc();
                         if( chat_npc != nullptr ) {

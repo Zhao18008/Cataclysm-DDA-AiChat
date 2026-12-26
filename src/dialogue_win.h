@@ -40,6 +40,8 @@ class dialogue_window
         /** Adds a message to the conversation history for a given speaker. */
         void add_to_history( const std::string &text, const std::string &speaker_name,
                              nc_color speaker_color );
+        /** Adds a message to the conversation history with a specific color (no speaker line). */
+        void add_to_history( const std::string &text, nc_color color );
         /** Adds a separator to the conversation history. */
         void add_history_separator();
 
@@ -122,7 +124,6 @@ class dialogue_window
         int portrait_inner_w = 0;
         int portrait_inner_h = 0;
 
-        void add_to_history( const std::string &text, nc_color color );
         void update_image_aspect( SDL_Texture *tex );
         bool wants_character_sidebar() const;
         void draw_character_sidebar( const std::string &npc_name );

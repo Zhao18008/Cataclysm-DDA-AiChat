@@ -71,6 +71,7 @@ struct ai_emotion_judge_result {
     ai_emotion_opinion_tier anger_tier = ai_emotion_opinion_tier::none;
     bool severe_offense = false;
     bool sincere_apology = false;
+    bool sincere_care = false; // 真诚关心/尊重边界/守信付出/悔改修复（非单纯嘴甜夸奖）
     std::string reason;
 };
 
@@ -88,6 +89,8 @@ struct ai_emotion_state {
     int last_decay_turn = 0;     // 独立整小时衰减游标，只前进不后退
     int last_eval_turn = 0;
     int offense_streak = 0;      // 0..10
+    int praise_chain = 0;        // 非走心同签名夸奖连击（0..10，每小时 -1）
+    int last_praise_sig = -1;    // 上一轮非走心正向夸奖签名（-1 表示无）
     int last_offense_turn = 0;   // 最近一次冒犯性攻击（severe 或 anger up）回合
     int last_warn_turn = 0;
     int daily_window_day = 0;
@@ -222,11 +225,15 @@ struct ai_emotion_poll_notice {
     bool has_change = false;
     bool failed = false;
     bool rollback_blocked = false;
+    // 并发丢弃：job.turn 早于 last_eval_turn 的过期结果（并非读档回退），派发层静默不写正文
+    bool superseded_drop = false;
     bool io_error = false;
     bool triggered_hostile = false;
     int warning_level = 0;
     std::string text;
-    // 结构化结算结果，供对话窗轻量系统行组装使用（原生数值只进 UI，不进 prompt）
+    // 失败分支的简短原因（已剥掉 NPC 名前缀），供对话窗旁白直接拼入
+    std::string fail_reason;
+    // 结构化结算结果，供对话窗旁白与侧栏刷新组装使用（原生数值只进 UI，不进 prompt）
     bool settled = false;
     ai_emotion_mood mood = ai_emotion_mood::calm;
     int mood_intensity = 0;
@@ -244,9 +251,12 @@ struct ai_emotion_poll_notice {
 // 清洗近期对话背景条目：剥离 [[表情:...]]（兼容中英文冒号）与时间戳前缀、去控制字符并截断
 std::string ai_emotion_sanitize_turn_text( const std::string &s, size_t max_chars = 300 );
 std::string ai_emotion_sidebar_text( const ai_emotion_state &state, int now_turn, int turns_per_hour );
-// 侧栏情绪统一配色与文案前缀（纯函数，不访问 ui_manager/g；后缀 [评估中…] 等由 UI 层追加且不改色）
+// 侧栏情绪统一配色与程度词（纯函数，不访问 ui_manager/g；后缀省略号由 UI 层追加且不改色）
 nc_color ai_emotion_color_for( ai_emotion_mood m );
-std::string ai_emotion_format_mood_prefix( const ai_emotion_state &decayed );
+// 按强度取自然中文程度词（侧栏与 E 面板共用；calm 恒为「平静」，不产生数字）
+std::string ai_emotion_mood_word_with_degree( ai_emotion_mood m, int intensity );
+// 取衰减后状态的纯程度词（无数字无标签；calm 恒「平静」）
+std::string ai_emotion_mood_word( const ai_emotion_state &decayed );
 
 // 上层 UI 派发放置在 ai_emotion 以外的统一入口，避免纯逻辑层直接触碰 g->u 消息系统
 namespace ai_hooks

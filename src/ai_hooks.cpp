@@ -238,8 +238,9 @@ void pump_emotion_to_messages()
     ai_hooks::ai_emotion_pump_and_dispatch( nullptr, character_id(), nullptr );
 }
 
-// E 键情绪与关系详情面板（uilist）：展示原生四维、好感档位、敌对距离、累积槽、日限与最近记录，
-// 以及 3 个手动操作项。所有写盘都走显式 stamp/raw 窗口校验，失败不覆盖外部手改。
+// E 键情绪与关系详情面板（uilist）：标题复用原版 opinion_text() 四维描述并附关系档位，
+// 正文展示情绪程度词、关系积累、今日已变化、冒犯积累与最近记录，以及 3 个手动操作项。
+// 所有写盘都走显式 stamp/raw 窗口校验，失败不覆盖外部手改。
 void show_emotion_info_panel( npc &who, dialogue_window &d_win )
 {
     if( g == nullptr ) {
@@ -254,22 +255,18 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
     };
 
     auto build_header_text = [&]( const ai_emotion_state &st ) {
-        std::string txt = string_format(
-            "原生：信任 %d  价值 %d  恐惧 %d  愤怒 %d（好感 %d「%s」）\n"
-            "敌对阈值 %d（当前愤怒距阈值还差 %d 点）；安全缓冲线 %d",
-            who.op_of_u.trust, who.op_of_u.value, who.op_of_u.fear, who.op_of_u.anger,
-            ai_calc_affection( who.op_of_u ), ai_affection_label( ai_calc_affection( who.op_of_u ) ),
-            std::max( 3, who.hostile_anger_level() ),
-            std::max( 3, who.hostile_anger_level() ) - who.op_of_u.anger,
-            std::max( 0, std::max( 3, who.hostile_anger_level() ) - 3 ) );
+        // 直接复用原版四维描述：统一措辞、自动本地化，改数值口径时无需两边改词
+        std::string txt = who.opinion_text();
+        txt += string_format( _( "\n关系：%s" ),
+                              ai_affection_label( ai_calc_affection( who.op_of_u ) ).c_str() );
         const std::string last_err = ai_emotion_last_error( who.getID() );
         const ai_emotion_ui_status panel_us = ai_emotion_get_ui_status( who.getID() );
         if( panel_us.state == ai_emotion_ui_status::failed || !last_err.empty() ) {
-            txt += "\n<color_light_red>最近评估失败：" +
+            txt += _( "\n<color_light_red>上次评估未成功：" ) +
                    ( last_err.empty() ? panel_us.last_error : last_err ) + "</color>";
         }
         if( ai_emotion_is_from_future( st, now_turn ) ) {
-            txt += _( "\n<color_light_red>注意：该记录含有晚于当前回合的时间戳（疑似读档回档），已暂时隐藏未来情绪。</color>" );
+            txt += _( "\n<color_light_red>这份记录来自更晚的时间（可能读取了旧档），当前已暂时隐藏。按 t 可恢复。</color>" );
         }
         return txt;
     };
@@ -279,18 +276,30 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
         }
         const bool from_future = ai_emotion_is_from_future( st, now_turn );
         const ai_emotion_state dec = ai_emotion_preview_state( st, now_turn, turns_per_hour );
-        m.entries[0].txt = string_format( "当前情绪：%s（强度 %d，游戏内衰减后 %d）  来由：%s",
-                                          ai_emotion_mood_cn( dec.mood ),
-                                          from_future ? 0 : st.mood_intensity, dec.mood_intensity,
-                                          dec.mood_reason.empty() ? "无" : dec.mood_reason );
-        m.entries[1].txt = string_format( "累积槽（±100 结算 ±1）：信任 %+.1f  价值 %+.1f  戒备 %+.1f  怒意 %+.1f",
-                                          dec.trust_acc, dec.value_acc, dec.fear_acc, dec.anger_acc );
-        m.entries[2].txt = string_format( "今日已写原生量：信任 %+d/±4  价值 %+d/±4  戒备 %+d/±3  怒意 %+d（-2~+3）",
-                                          st.daily_delta_trust, st.daily_delta_value,
-                                          st.daily_delta_fear, st.daily_delta_anger );
-        m.entries[3].txt = string_format( "连续冒犯计数：%d（最近冒犯回合 %d，每 2 小时无冒犯 -1）  后台任务：%d 条",
-                                          st.offense_streak, st.last_offense_turn,
-                                          ai_emotion_pending_count( who.getID() ) );
+        const std::string word_dec = ai_emotion_mood_word_with_degree( dec.mood, dec.mood_intensity );
+        const std::string word_now = ai_emotion_mood_word_with_degree( st.mood, st.mood_intensity );
+        const std::string reason = dec.mood_reason.empty() ? "无" : dec.mood_reason;
+        if( from_future ) {
+            // 未来记录已整体隐藏，不能把隐藏后的默认态误显示成「平静」
+            m.entries[0].txt = "当前情绪：未知  缘由：已因读取旧档暂时隐藏（按 t 修复）";
+        } else if( word_now == word_dec ) {
+            m.entries[0].txt = string_format( "当前情绪：%s  缘由：%s",
+                                              word_now.c_str(), reason.c_str() );
+        } else {
+            m.entries[0].txt = string_format( "当前情绪：%s（时间平复后：%s）  缘由：%s",
+                                              word_now.c_str(), word_dec.c_str(), reason.c_str() );
+        }
+        m.entries[1].txt = string_format(
+            "关系积累（满 100 转化 1 点变化）：信任 %+.1f  价值 %+.1f  恐惧 %+.1f  愤怒 %+.1f",
+            dec.trust_acc, dec.value_acc, dec.fear_acc, dec.anger_acc );
+        m.entries[2].txt = string_format(
+            "今日已变化：信任 %+d  价值 %+d  恐惧 %+d  愤怒 %+d（日常上限：信任/价值 ±4、恐惧 ±3、愤怒 -2~+3）",
+            st.daily_delta_trust, st.daily_delta_value, st.daily_delta_fear, st.daily_delta_anger );
+        const int pending_n = ai_emotion_pending_count( who.getID() );
+        m.entries[3].txt = string_format(
+            "冒犯积累：%d（2 小时无冒犯淡忘 1 点）  正在评估：%s",
+            st.offense_streak,
+            pending_n > 0 ? string_format( "%d 项", pending_n ).c_str() : "无" );
     };
 
     bool closed = false;
@@ -298,7 +307,7 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
         const ai_emotion_load_result lr = ai_emotion_load_via_path( path );
         if( lr.status == ai_emotion_load_status::io_error ) {
             const std::string tip = "情绪状态文件读取失败：" + lr.error;
-            d_win.add_to_history( tip, _( "系统" ), c_light_red );
+            d_win.add_to_history( tip, c_light_red );
             popup( "%s", tip );
             return;
         }
@@ -318,17 +327,22 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
         const size_t ev_count = st.recent_events.size();
         const size_t start_ev = ev_count > 10 ? ev_count - 10 : 0;
         if( ev_count > start_ev ) {
-            menu.addentry( 300, false, -2, _( "──── 最近情绪/关系记录 ────" ) );
+            menu.addentry( 300, false, -2, _( "──── 最近的变化 ────" ) );
         }
         for( size_t i = start_ev; i < ev_count; ++i ) {
-            menu.addentry( 100 + static_cast<int>( i ), false, -2,
-                           "· " + st.recent_events[i].summary );
+            const auto &ev = st.recent_events[i];
+            // 兼容旧文件：旧 summary 可能已以「时刻 」开头，避免重复显示时刻
+            const bool dup_header = !ev.header.empty() &&
+                                    ev.summary.rfind( ev.header + " ", 0 ) == 0;
+            const std::string line = "· " + ( dup_header || ev.header.empty() ?
+                                             ev.summary : ev.header + " " + ev.summary );
+            menu.addentry( 100 + static_cast<int>( i ), false, -2, line );
         }
 
         menu.addentry( 301, false, -2, _( "──── 手动操作 ────" ) );
-        menu.addentry( 200, true, 't', _( "截断未来时间标记到当前回合（保留情绪与累积槽，回档解封）" ) );
-        menu.addentry( 201, true, 'r', _( "清空情绪与累积槽（不动原生好感，先取消后台旧任务防止回写）" ) );
-        menu.addentry( 202, true, 'l', _( "重新读取情绪文件（应用外部手改）" ) );
+        menu.addentry( 200, true, 't', _( "修复时间标记（读取旧档后恢复正常评估，保留当前情绪与积累）" ) );
+        menu.addentry( 201, true, 'r', _( "清空情绪与积累（不影响现有的信任、价值、恐惧、愤怒数值）" ) );
+        menu.addentry( 202, true, 'l', _( "重新读取记录（加载你在文件里手改的内容）" ) );
 
         int sig_pending_total = ai_emotion_pending_total();
         int sig_npc_pending = ai_emotion_pending_count( who.getID() );
@@ -368,7 +382,7 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
                 if( fresh.status != ai_emotion_load_status::io_error ) {
                     const std::string new_text = build_header_text( fresh.state );
                     // uilist 窗口高度只在首次 setup 计算一次：仅当 header 行数不变时原地替换文本，
-                    // 行数变化（如首次出现「最近评估失败」行）则 break 内层走外层完整重建菜单以重算高度。
+                    // 行数变化（如首次出现「上次评估未成功」行）则 break 内层走外层完整重建菜单以重算高度。
                     if( std::count( new_text.begin(), new_text.end(), '\n' ) ==
                         std::count( menu.text.begin(), menu.text.end(), '\n' ) ) {
                         menu.text = new_text;
@@ -405,13 +419,13 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
                 ai_emotion_clear_rollback_prompted( who.getID() );
                 ai_emotion_refresh_sidebar( who, d_win );
                 const std::string done = menu.ret == 200 ?
-                    _( "已把未来时间标记收敛到当前回合，后续对话可正常累积情绪。" ) :
-                    _( "已清空情绪与累积槽（原生好感未改动），后台旧评估已取消。" );
-                d_win.add_to_history( done, _( "系统" ), c_light_green );
+                    _( "已把时间标记修复到当前回合，后续对话可正常累积情绪。" ) :
+                    _( "已清空情绪与积累（信任、价值、恐惧、愤怒数值未变），并取消了后台未完成的评估。" );
+                d_win.add_to_history( done, c_light_green );
             } else {
                 const std::string fail_msg =
                     _( "写入被拦截：文件在窗口内被外部修改或写入失败，未覆盖你的修改。请按 重新读取 后再试。" );
-                d_win.add_to_history( fail_msg, _( "系统" ), c_light_red );
+                d_win.add_to_history( fail_msg, c_light_red );
                 popup( "%s", fail_msg );
             }
             continue;
@@ -439,7 +453,7 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                 const std::string tip = ( att == NPCATT_FLEE_TEMP || att == NPCATT_FLEE ) ?
                     string_format( "%s 正畏惧地避开你，暂时不肯交谈。", act_npc->get_name() ) :
                     string_format( "%s 已经与你敌对，不愿与你自由交谈。", act_npc->get_name() );
-                d_win.add_to_history( tip, _( "系统" ), c_light_red );
+                d_win.add_to_history( tip, c_light_red );
                 add_msg( m_bad, "%s", tip );
                 return true;
             }
@@ -699,7 +713,7 @@ void ai_emotion_refresh_sidebar( npc &who, dialogue_window &d_win )
     const bool enabled = ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED );
     const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( who ) );
     if( enabled && lr.status == ai_emotion_load_status::ok ) {
-        txt = ai_emotion_sidebar_text( lr.state, now_turn, turns_per_hour );
+        txt = "情绪:" + ai_emotion_sidebar_text( lr.state, now_turn, turns_per_hour );
         if( !ai_emotion_is_from_future( lr.state, now_turn ) ) {
             const ai_emotion_state decayed = ai_emotion_preview_state( lr.state, now_turn, turns_per_hour );
             col = ai_emotion_color_for( decayed.mood );
@@ -710,13 +724,9 @@ void ai_emotion_refresh_sidebar( npc &who, dialogue_window &d_win )
         d_win.set_ai_emotion_line( "", c_light_gray );
         return;
     }
-    // 任务状态后缀只追加在末尾，不覆盖情绪本身的颜色
-    if( us.active_count > 0 ) {
-        txt += " [评估中…]";
-    } else if( us.queued_count > 0 ) {
-        txt += " [排队" + std::to_string( us.queued_count ) + "]";
-    } else if( us.state == ai_emotion_ui_status::failed ) {
-        txt += " [评估失败]";
+    // 后台仍在评估时仅在末尾追加省略号，不覆盖情绪本身的颜色
+    if( us.active_count > 0 || us.queued_count > 0 ) {
+        txt += "…";
     }
     d_win.set_ai_emotion_line( txt, col );
 }

@@ -272,8 +272,8 @@ std::string ai_usage_lines( npc &who, int prompt, int completion, int cache_hit,
     const std::string pct_str = string_format( "%.2f", 100.0 * prompt / window ) + "%";
     const std::string detail = total > 0 ?
                                ( cache_hit >= 0 ?
-                                 string_format( "本轮 %d（输入 %d / 输出 %d）· 缓存 %d（命中 %d / 未命中 %d）",
-                                                total, prompt, completion, prompt,
+                                 string_format( "本轮 %d（输入 %d / 输出 %d）· 缓存 命中 %d / 未命中 %d",
+                                                total, prompt, completion,
                                                 cache_hit, cache_miss ) :
                                  string_format( "本轮 %d（输入 %d / 输出 %d）· 缓存 %s",
                                                 total, prompt, completion, cache_str.c_str() ) ) :
@@ -745,7 +745,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         const std::string tip = ( att == NPCATT_FLEE_TEMP || att == NPCATT_FLEE ) ?
             string_format( "%s 正畏惧地避开你（暂时逃离期间无法搭话）。", who->get_name() ) :
             string_format( "%s 已经与你敌对，拒绝自由交谈。", who->get_name() );
-        d_win.add_to_history( tip, _( "系统" ), c_light_red );
+        d_win.add_to_history( tip, c_light_red );
         add_msg( m_bad, "%s", tip );
         return;
     }
@@ -753,12 +753,19 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
     while( true ) {
         if( ai_chat_npc_hard_blocked( *who ) ) {
             d_win.add_to_history( string_format( "（%s 已转为敌对，自由对话结束）", who->get_name() ),
-                                  _( "系统" ), c_light_red );
+                                  c_light_red );
             ui_manager::redraw();
             return;
         }
-        // 输入循环入口驱动一次后台情绪裁判结算并派发通知（主线程）
-        ai_hooks::ai_emotion_pump_and_dispatch( &d_win, who->getID(), nullptr );
+        // 输入循环入口驱动一次后台情绪裁判结算并派发通知（主线程）；
+        // 若本轮结算刚好触发翻脸，pump 已写出统一旁白并置位 close_requested_early，
+        // 这里立即安全结束自由对话，避免让玩家在已翻脸的 NPC 身上再白输入一轮。
+        bool close_requested_early = false;
+        ai_hooks::ai_emotion_pump_and_dispatch( &d_win, who->getID(), &close_requested_early );
+        if( close_requested_early ) {
+            ui_manager::redraw();
+            return;
+        }
 
         string_input_popup popup;
         popup.title( _( "自由对话：输入你想说的话" ) )
@@ -789,7 +796,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         popup.query( true, false, idle_cb );
         if( close_requested ) {
             d_win.add_to_history( string_format( "（%s 已与你翻脸，本次自由对话结束）", who->get_name() ),
-                                  _( "系统" ), c_light_red );
+                                  c_light_red );
             ui_manager::redraw();
             return;
         }
@@ -800,7 +807,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             if( pending > 0 ) {
                 d_win.add_to_history(
                     string_format( _( "（仍有 %d 条情绪评估在后台进行，完成后将自动结算）" ), pending ),
-                    _( "系统" ), c_light_gray );
+                    c_light_gray );
                 ui_manager::redraw();
             }
             return;
@@ -852,7 +859,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         if( ai_bg_has_task_for_npc( *who ) ) {
             if( ai_wait_bg_task_for_npc( *who, &d_win ) == ai_bg_wait_result::cancelled ) {
                 d_win.add_to_history( _( "（已取消上次记忆整理，记忆文件未改动）" ),
-                                      _( "系统" ), c_light_gray );
+                                      c_light_gray );
                 ui_manager::redraw();
             }
         }
@@ -900,7 +907,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             ai_journal_mark_auto_checked();
             if( ai_journal_auto_check( *who, &d_win ) ) {
                 // 开场自动过程总结被 ESC 取消：不推进游标，退回输入循环让玩家重发
-                d_win.add_to_history( _( "（已取消过程总结，未写入记录）" ), _( "系统" ), c_light_gray );
+                d_win.add_to_history( _( "（已取消过程总结，未写入记录）" ), c_light_gray );
                 ui_manager::redraw();
                 continue;
             }
@@ -1297,7 +1304,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
                         }
                     }
                     add_msg( m_bad, _( "AI流式回复中断，内容已丢弃。" ) );
-                    d_win.add_to_history( _( "[回复中断，内容已丢弃]" ), _( "系统" ), c_light_gray );
+                    d_win.add_to_history( _( "（回复中断，内容已丢弃）" ), c_light_gray );
                     network::release_request( req_id );
                     restore_scene_baseline();
                     clear_wait_status();
@@ -1478,7 +1485,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             restore_scene_baseline();
             clear_wait_status();
             // 保留界面上的「你说：…」，不写入 ai_chat_history / 记忆文件，回到输入循环让玩家改写重发
-            d_win.add_to_history( _( "[已取消本次请求]" ), _( "系统" ), c_light_gray );
+            d_win.add_to_history( _( "（已取消本次请求）" ), c_light_gray );
             ui_manager::redraw();
             continue;
         } else {
