@@ -38,6 +38,13 @@ int ai_utf8_char_count( const std::string &s );
 std::string ai_elapsed_text( long long elapsed_ms );
 // 默认润色模板原文（用于区分是否玩家自定义人设）
 const std::string &ai_default_polish_prompt();
+// 是否为默认润色模板：空串、当前 basic_prompt、或旧存档里持久化的旧版 basic_prompt 都算默认
+// （旧版模板：玩家打开过「编辑AI提示词【文本】」但没改字，编辑器会把当时的 basic_prompt 写进 ai_prompt 并随存档持久化）
+bool ai_is_default_polish_template( const std::string &text );
+// 是否有玩家自定义人设（自由对话专用提示词非空，或 AI 人设非空且不是默认润色模板）
+bool ai_npc_has_custom_persona( const npc &who );
+// 从一行「信任：3（较信任）；」式描述里提取括号内档位词（优先全角括号，其次半角），找不到返回空串
+std::string ai_extract_paren_label( const std::string &line );
 // 主动发言独立 Token 统计累加（key = NPC ID）
 void ai_proactive_accumulate( int npc_id, int prompt, int completion );
 // 复用摘要文件路径与解析，取 unresolved: 段下的 topic= 条目（纯值）

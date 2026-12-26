@@ -781,14 +781,15 @@ std::string build_system_prompt( npc &who )
     std::string persona;
     if( !who.ai.ai_free_chat_prompt.empty() ) {
         persona = who.ai.ai_free_chat_prompt;
-    } else if( !who.ai.ai_prompt.empty() && who.ai.ai_prompt != ai_default_polish_prompt() ) {
+    } else if( !ai_is_default_polish_template( who.ai.ai_prompt ) ) {
         persona = who.ai.ai_prompt;
     }
     if( !persona.empty() ) {
         // 只取核心人设与禁区：超长时按字符截断，不把十几段大范例全部塞进来
         sys += "\n# 人物设定（核心，务必遵循）\n" + truncate_chars( persona, 900 ) + "\n";
     }
-    if( who.myclass.is_valid() ) {
+    // 有玩家自定义人设时不再拼原版职业背景，避免两套身份设定冲突
+    if( !ai_npc_has_custom_persona( who ) && who.myclass.is_valid() ) {
         const std::string cls_id = who.myclass.str();
         if( cls_id != "NC_NONE" && cls_id != "NC_NONE_HARDENED" ) {
             const std::string job_desc = who.myclass->get_job_description();

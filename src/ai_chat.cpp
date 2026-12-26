@@ -60,33 +60,34 @@
 
 // ===== AI 对话相关（移植自 Breeze） =====
 const std::string basic_prompt =
-"# 你是谁 \n"
-"- 你是一个只会润色文本的AI，绝对服从命令，像一个流水线一样，接受用户输入的文本，并将润色后的文本返回。 \n"
-"# 你绝对要遵守的核心规则 \n"
-"- 你的任务是扮演npc，并基于npc角色设定和额外环境信息，对npc固定回复内容进行符合逻辑与性格的“润色扩写”，使其更加生动自然。\n"
-"- 你要始终明白，用户提供的是你所扮演的npc说的话。\n"
-"# 你接收的输入\n"
-"- 用户会给你提供npc的固定回复内容。\n"
-"# 你绝对要遵守的输出结果 \n"
-"- 你最终只需要将润色后的文本返回。并且绝对不能添加除了被润色文本之外的内容。 我不需要你返回思考过程、对用户恭维的话语。\n"
-"- 润色后的文本必须使用简体中文。若必须出现英文（专有名词、缩略语等），在英文后用中文括号标注中文含义，格式如「YES（是）」。\n"
-"# 已知的游戏数据信息 \n"
-"## npc的基本信息 \n"
-"- 姓名：%s \n"
-"- 性别：%s \n"
-"- 职业：%s \n"
-"- 勇敢：%s \n"
-"- 良心：%s \n"
-"- 侵略性：%s \n"
-"## npc对玩家的态度 \n"
-"- 信任：%s \n"
-"- 恐惧：%s \n"
-"- 功利性地衡量玩家的价值：%s \n"
-"- 愤怒：%s \n"
-"## 玩家的基本信息 \n"
-"- 姓名：%s \n"
-"- 性别：%s \n"
-"## 周围的情况 \n"
+"# 你的任务\n"
+"- 你是角色台词润色助手。你负责把 NPC 原本要说的台词，用贴合这个角色身份、性格与当下口吻的方式重新表达。\n"
+"- 输入会给你「npc说：」加上一句原版台词，这是这个角色此刻想要表达的意思与立场。\n"
+"# 润色的分寸\n"
+"- 意思与立场忠于原台词：原台词是答应、拒绝、感谢、警告还是闲聊，措辞可以变自然生动，但原台词的核心结论和态度保持一致，不替角色许下原台词没有的承诺，也不额外增添要求。\n"
+"- 性格与关系决定说话方式：同一句意思，好斗强硬的人说得直接带刺，温和或胆小的人说得委婉克制；对玩家信任亲近时可以热络随意，反感或生气时则冷淡客气或不耐烦。具体分寸参考下面给出的性格倾向与四维态度。\n"
+"- 结合处境自然表达：职业背景、性格与周围是否有敌人可以影响用词和语气。日常平和的交谈保持轻松日常即可，只有在当前处境相关时才顺势带出紧迫感或职业习惯。\n"
+"- 篇幅贴合原台词：在原台词的信息量基础上顺带点出神态、语气或简短心理，把一句话说活即可，不把短句拉成长篇独白，也不在台词里直接念出数据数值。\n"
+"# 输出格式\n"
+"- 只输出润色后的 NPC 台词本身，不带「npc说：」前缀、外层引号、旁白解释或思考过程。\n"
+"- 使用简体中文；专有名词或缩略语若保留英文，在英文后用中文括号标注中文含义，格式如「YES（是）」。\n"
+"# 角色资料（性格数值范围 -10~10，0 附近为普通，正负两端代表相反倾向；括号内是已换算好的中文倾向词）\n"
+"## npc的基本信息\n"
+"- 姓名：%s\n"
+"- 性别：%s\n"
+"- 职业：%s\n"
+"- 勇敢：%s\n"
+"- 利他：%s\n"
+"- 攻击性：%s\n"
+"## npc对玩家的态度（四维关系倾向，数值越高该项越强）\n"
+"- 信任：%s\n"
+"- 恐惧：%s\n"
+"- 价值：%s\n"
+"- 愤怒：%s\n"
+"## 玩家的基本信息\n"
+"- 姓名：%s\n"
+"- 性别：%s\n"
+"## 周围的情况\n"
 "- 是否有可见的敌人：%s"
 ;
 
@@ -144,19 +145,41 @@ std::string fill_prompt( const std::string &original_prompt, npc &n, bool for_im
         if( n.get_hostile_creatures( 60 ).empty() == false ) {
             has_visible_enemy = "是";
         }
+        // 性格三项与四维都拼成「数值（中文倾向词）」，供润色模型直接按词把握分寸，不用自己换算 -10~10。
+        // 性格词复用 npc_state_to_string 的同一份词表（ai_personality_word 内部已 clamp）；
+        // 四维档位词直接取原版 opinion_text() 译文括号里的词，上游改阈值/改词会自动跟随。
+        const auto fmt_attr = []( int v, const char *word ) {
+            return string_format( "%d（%s）", v, word );
+        };
+        const std::string op = n.opinion_text();
+        std::vector<std::string> op_lines;
+        std::istringstream op_stream( op );
+        for( std::string line; std::getline( op_stream, line ) && op_lines.size() < 4; ) {
+            op_lines.push_back( line );
+        }
+        const auto op_word = [&]( std::size_t idx ) {
+            return idx < op_lines.size() ? ai_extract_paren_label( op_lines[idx] ) : std::string();
+        };
+        const auto fmt_op = []( int v, const std::string &label ) {
+            return label.empty() ? std::to_string( v ) :
+                   string_format( "%d（%s）", v, label.c_str() );
+        };
         prompt = string_format( original_prompt,
             // npc的基本信息
             n.get_name(),
             n.male ? "男" : "女",
             n.myclass->get_name(),
-            n.personality.bravery,
-            n.personality.altruism,
-            n.personality.aggression,
-            // 对玩家的态度
-            n.op_of_u.trust,
-            n.op_of_u.fear,
-            n.op_of_u.value,
-            n.op_of_u.anger,
+            fmt_attr( std::clamp<int>( n.personality.bravery, -10, 10 ),
+                      ai_personality_word( 1, n.personality.bravery ) ),
+            fmt_attr( std::clamp<int>( n.personality.altruism, -10, 10 ),
+                      ai_personality_word( 3, n.personality.altruism ) ),
+            fmt_attr( std::clamp<int>( n.personality.aggression, -10, 10 ),
+                      ai_personality_word( 0, n.personality.aggression ) ),
+            // 对玩家的态度（顺序与原版 opinion_text() 四行一致：信任、恐惧、价值、愤怒）
+            fmt_op( static_cast<int>( n.op_of_u.trust ), op_word( 0 ) ),
+            fmt_op( static_cast<int>( n.op_of_u.fear ), op_word( 1 ) ),
+            fmt_op( static_cast<int>( n.op_of_u.value ), op_word( 2 ) ),
+            fmt_op( static_cast<int>( n.op_of_u.anger ), op_word( 3 ) ),
             // 玩家的基本信息
             player.get_name(),
             player.male ? "男" : "女",
@@ -204,7 +227,8 @@ std::string build_prompt( npc &n, bool for_image )
     std::string template_str = "";
     std::string prompt = "";
     if( !for_image ) {
-        template_str = !n.ai.ai_prompt.empty() ? n.ai.ai_prompt : basic_prompt;
+        // 旧存档里存了旧版默认模板的 NPC 自动改用新版 basic_prompt；玩家自己改过的文本原样用
+        template_str = ai_is_default_polish_template( n.ai.ai_prompt ) ? basic_prompt : n.ai.ai_prompt;
     } else {
         template_str = !n.ai.ai_prompt_for_image.empty() ? n.ai.ai_prompt_for_image : basic_prompt_for_image;
     }
@@ -832,14 +856,15 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
                                    npc_name, player_name,     // 你是谁：我是谁、对面是谁
                                    npc_name, player_name,     // 核心规则：以谁的身份、对谁的态度
                                    player_name, npc_name );   // 核心规则：谁提出要求、用谁的口吻
-        // 自由对话人设：优先专用提示词，其次 NPC 的 AI 人设（排除默认润色模板 basic_prompt）
+        // 自由对话人设：优先专用提示词，其次 NPC 的 AI 人设（空串/新版与旧版默认润色模板都不算人设）
         if( !who->ai.ai_free_chat_prompt.empty() ) {
             system_prompt += "\n# 人物设定（务必遵循）\n" + who->ai.ai_free_chat_prompt + "\n";
-        } else if( !who->ai.ai_prompt.empty() && who->ai.ai_prompt != basic_prompt ) {
+        } else if( !ai_is_default_polish_template( who->ai.ai_prompt ) ) {
             system_prompt += "\n# 你的专属设定（务必遵循）\n" + who->ai.ai_prompt + "\n";
         }
-        // 职业背景自述（job_description 是人设来源；无职业或空描述时不注入，避免"无职业/我在闲逛"式空话）
-        if( who->myclass.is_valid() ) {
+        // 职业背景自述（job_description 是人设来源；无职业或空描述时不注入，避免"无职业/我在闲逛"式空话）。
+        // 有玩家自定义人设时不再拼原版职业背景，避免两套身份设定冲突。
+        if( !ai_npc_has_custom_persona( *who ) && who->myclass.is_valid() ) {
             const std::string cls_id = who->myclass.str();
             if( cls_id != "NC_NONE" && cls_id != "NC_NONE_HARDENED" ) {
                 const std::string job_desc = who->myclass->get_job_description();

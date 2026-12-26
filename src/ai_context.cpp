@@ -441,9 +441,9 @@ std::string npc_state_to_string( npc &who )
     const std::string rel = ai_affection_label( aff );
     out += string_format( "- 对%s的关系：%s（好感值 %d，范围 -100~100）\n",
                           get_player_character().get_name(), rel, aff );
-    // 有自定义自由对话提示词（ai_free_chat_prompt）时，人物性格以玩家写的提示词为准，
-    // 不再注入引擎性格数值，避免与提示词设定冲突或稀释其效果。
-    if( who.ai.ai_free_chat_prompt.empty() ) {
+    // 有玩家自定义人设（自由对话专用提示词，或非默认润色模板的 AI 人设）时，
+    // 人物性格以玩家写的提示词为准，不再注入引擎性格数值，避免与提示词设定冲突或稀释其效果。
+    if( !ai_npc_has_custom_persona( who ) ) {
         // 性格值标称范围 -10~10，但高血量/属性类模组会让它越界（实测出现勇敢 127），
         // 直接输出会让模型把越界值当真实性格强度，故截断到标称范围。
         // personality 成员是 int8_t，与字面量 -10/10 混用会让 std::clamp 模板推导歧义，故显式指定 <int>
@@ -1685,6 +1685,35 @@ static std::string item_fact_note( const itype *t )
 }
 
 } // namespace
+
+// 四维性格档位词对外入口：复用匿名 namespace 内的 personality_word，保持单一词表
+const char *ai_personality_word( int dim_index, int v )
+{
+    const int clamped = std::clamp( v, -10, 10 );
+    switch( dim_index ) {
+        case 0:
+            return personality_word( personality_dim::aggression, clamped );
+        case 1:
+            return personality_word( personality_dim::bravery, clamped );
+        case 2:
+            return personality_word( personality_dim::collector, clamped );
+        case 3:
+        default:
+            return personality_word( personality_dim::altruism, clamped );
+    }
+}
+
+std::string ai_npc_personality_qualitative( const npc_personality &p )
+{
+    const int agg = std::clamp<int>( p.aggression, -10, 10 );
+    const int bra = std::clamp<int>( p.bravery, -10, 10 );
+    const int col = std::clamp<int>( p.collector, -10, 10 );
+    const int alt = std::clamp<int>( p.altruism, -10, 10 );
+    return std::string( "攻击性：" ) + personality_word( personality_dim::aggression, agg ) +
+           "、勇敢：" + personality_word( personality_dim::bravery, bra ) +
+           "、收集癖：" + personality_word( personality_dim::collector, col ) +
+           "、利他：" + personality_word( personality_dim::altruism, alt );
+}
 
 // ===== 关键词触发装备描述注入（2026-12-23） =====
 // 仅扫描当前这一轮 [user] 原文（player_input），按「装备基础名(P1) / 武器类别词(P2) /
@@ -3184,7 +3213,9 @@ std::string build_scene_snapshot( npc &who, const std::string &player_input,
     }
 
     out += "# 你自己\n";
-    const bool has_real_job = who.myclass.is_valid() &&
+    // 有玩家自定义人设时不显示原版职业名，避免与自定义身份设定冲突
+    const bool has_real_job = !ai_npc_has_custom_persona( who ) &&
+                              who.myclass.is_valid() &&
                               who.myclass.str() != "NC_NONE" &&
                               who.myclass.str() != "NC_NONE_HARDENED";
     out += "- 姓名：" + who.get_name() +

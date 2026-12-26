@@ -13,6 +13,7 @@
 class Character;
 struct itype;
 class npc;
+struct npc_personality;
 namespace Messages
 {
 struct recent_message;
@@ -39,6 +40,12 @@ extern std::map<int, ai_social_record> g_ai_social_log;
 // 供 AI 上下文描述与多表情立绘选图共用；-9~9 返回「感到平静」（语义上是「无情绪」中间层），
 // -19~-10 为「感到不悦」。档位词需与图片文件名末尾的情绪词一致。
 std::string morale_word( int m );
+// 四维性格档位词（与 npc_state_to_string 共用同一份词表，不另起映射）：
+// dim_index 0 攻击性 / 1 勇敢 / 2 收集癖 / 3 利他；v 先 clamp 到 -10~10 再取词。
+const char *ai_personality_word( int dim_index, int v );
+// 四维性格定性串（不带数字，供情绪裁判上下文用）：
+// 「攻击性：<词>、勇敢：<词>、收集癖：<词>、利他：<词>」
+std::string ai_npc_personality_qualitative( const npc_personality &p );
 // 档位显示色：按 morale_word 的档位词映射，正向绿 / 中间灰 / 负向红（同 mood_faces.json 语义）。
 // 只用于 UI 显示，绝不拼进 AI 提示词或选图匹配——那些走无色的 morale_word。
 nc_color morale_word_color( int m );

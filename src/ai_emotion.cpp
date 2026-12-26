@@ -1154,11 +1154,12 @@ std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
     } else {
         rel_desc = ai_affection_label( ai_calc_affection( cur_op ) );
     }
+    // 这段 prompt 写给 NPC 本人，用第二人称或无人称，不写死第三人称「她」
     std::string patience;
     if( decayed.offense_streak >= 3 || cur_op.anger >= hostile_lvl - 1 ) {
-        patience = "她已接近忍耐极限";
+        patience = "已接近忍耐极限";
     } else if( decayed.offense_streak > 0 || cur_op.anger >= hostile_lvl - 3 ) {
-        patience = "她对你的耐心已不如从前";
+        patience = "你的耐心已不如从前";
     }
 
     if( proactive ) {
@@ -1187,7 +1188,7 @@ std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
     if( !patience.empty() ) {
         out += "- 忍耐状态：" + patience + "\n";
     }
-    out += "- 演绎要求：本轮语气、亲疏分寸与身体边界优先按此刻即时心情与忍耐状态表现，此条优先于其他设定中按身体士气档位词（如感觉很棒、感到不悦等）推定的情绪联动。长期关系好只代表彼此熟悉、事后更容易和好，不代表此刻可以无视对方当下的抗拒与心情；若此刻心情为生气、烦躁或害怕，应真实表现冷淡、抗拒或脾气，不要因关系亲密而无条件顺从或瞬间消气，但也不必把一时心情直接等同于彻底否定长期感情。\n";
+    out += "- 演绎要求：本轮语气、亲疏分寸与身体边界优先按此刻即时心情与忍耐状态表现，此条优先于其他设定中按身体士气档位词（如感觉很棒、感到不悦等）推定的情绪联动。长期关系好只代表彼此熟悉、事后更容易和好，不代表此刻可以无视对方当下的抗拒与心情；若此刻心情为生气、烦躁或害怕，应真实表现抗拒与不满，但表现方式贴合你自己的性格与说话习惯（例如克制内敛的人更可能沉默疏远、语气冷淡，直率急躁的人更可能直接呛声或发火），不必套用统一反应，也不必把一时心情直接等同于彻底否定长期感情。\n";
     return out;
 }
 
@@ -1621,7 +1622,9 @@ void em_drain_next( ai_emotion_channel &ch, std::vector<ai_emotion_poll_notice> 
             ai_emotion_poll_notice n;
             n.npc_id = dropped.npc_id;
             n.npc_name = dropped.npc_name;
+            n.npc_is_male = dropped.npc_is_male;
             n.failed = true;
+            n.fail_reason = "情绪评估未配置（缺少「" + missing + "」）";
             n.text = "情绪评估未配置（缺少「" + missing + "」），后台队列已清空";
             out_notices->push_back( n );
         }
@@ -1643,7 +1646,9 @@ void em_drain_next( ai_emotion_channel &ch, std::vector<ai_emotion_poll_notice> 
             ai_emotion_poll_notice n;
             n.npc_id = next.npc_id;
             n.npc_name = next.npc_name;
+            n.npc_is_male = next.npc_is_male;
             n.failed = true;
+            n.fail_reason = "情绪评估请求未能发出";
             n.text = "情绪评估请求未能发出";
             out_notices->push_back( n );
         }
@@ -1659,6 +1664,7 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
     ai_emotion_poll_notice notice;
     notice.npc_id = job.npc_id;
     notice.npc_name = job.npc_name;
+    notice.npc_is_male = job.npc_is_male;
 
     auto fail = [&]( const std::string &reason ) {
         ch.ui.state = ai_emotion_ui_status::failed;
@@ -2048,7 +2054,7 @@ void ai_emotion_build_judge_prompts( const std::string &npc_name,
         "- trust_tier / value_tier / fear_tier / anger_tier："
         "down_clear（明显下降）、down_slight（轻微下降）、none（基本不变）、"
         "up_slight（轻微上升）、up_clear（明显上升）。\n"
-        "  方向说明：trust/value 的 up 表示信任/看重上升，down 表示信任/看重下降（value 指看重你这个人与你在她心中的分量）；"
+        "  方向说明：trust/value 的 up 表示信任/看重上升，down 表示信任/看重下降（value 指看重你这个人与你在其心中的分量）；"
         "anger 的 up 表示愤怒上升（更生气），down 表示愤怒消减（平静消气）；"
         "fear 的 up 表示恐惧加深（更害怕/警惕），down 表示恐惧减轻（放松安心）。\n"
         "- severe_offense：布尔值，只有严重侮辱、人格践踏、致命威胁、严重背叛，或玩家无视 NPC 明确拒绝/警告后仍继续或加重肢体与隐私越界行为时才为 true\n"
@@ -2062,6 +2068,9 @@ void ai_emotion_build_judge_prompts( const std::string &npc_name,
         "- 重视 NPC 回应佐证：NPC 回复中若明确抗拒、推开、警告、拔剑或要求道歉，是判断行为越界与愤怒程度的重要依据；若上一轮 NPC 已明确拒绝或警告、本轮玩家仍继续同类行为，应判 severe_offense=true 且 anger_tier 给 up_clear。\n"
         "- 关系层比心情层保守：日常嘴甜、外貌夸奖、调情、重复同一类恭维主要改变 mood（心情），trust/value 多给 none、少数给 up_slight，且 sincere_care 给 false；只有真诚关心、尊重对方明确表达的拒绝与边界、守信付出时才给 trust/value up 并令 sincere_care=true。\n"
         "- 恐惧加深只在玩家威胁恐吓或展示压倒性恶意时考虑；对方示弱求助、温柔安慰时 fear 可取 down（放松安心）。\n"
+        "- 结合人设与身份判断分寸：不同性格、职业背景与气质的角色对夸奖、调情、玩笑与亲近动作的接受度不同；人设中明确写出的雷区、底线与喜好优先作为判断依据，不要用千篇一律的标准套用所有角色。\n"
+        "- 结合同行关系理解玩笑与冒犯：正在同行跟随或身为盟友的角色，其日常互怼、玩笑与陌生人冒犯的含义可能不同，可结合上下文判断；但触及人设明确底线，或在对方已明确拒绝/警告后仍继续越界时，冒犯与愤怒判定尺度不放松。\n"
+        "- 结合天生性格理解反应强度：上下文给出天生性格倾向时，结合它把握情绪档位与起伏（例如好斗强硬者被冒犯更易愤怒、胆怯者面对威胁更易不安、利他者受真诚帮助更易感激亲近，温和或怯懦者日常更倾向忍耐或回避，但反复冒犯同样会累积不满），性格只影响情绪档位与强度倾向，不放宽明确拒绝后仍越界的严重冒犯判定。\n"
         "- trust / value 的 up 主要来自真诚关心、帮助与守信，日常奉承夸奖不足以提升；down 来自欺骗、嘲讽、拒绝与刻薄。\n";
 
     out_user = "【NPC 当前状态摘要】\n" + context_summary + "\n\n";
@@ -2248,7 +2257,8 @@ void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::str
         rounds.pop_front();
     }
 
-    // context_summary 只放定性档位、中文情绪词与简短人设，绝不放原生整数或敌对阈值
+    // context_summary 只放定性档位、中文情绪词与简短人设，绝不放原生整数或敌对阈值。
+    // 性别与同行身份照实告知裁判，只陈述事实不预设倾向（分寸由裁判按人设与关系自行判断）。
     std::string context_summary = "- 当前对玩家的关系档位：" +
                                   ai_affection_label( ai_calc_affection( who.op_of_u ) ) + "\n";
     context_summary += "- 当前情绪：" + std::string( ai_emotion_mood_cn( prev_state.mood ) );
@@ -2260,20 +2270,43 @@ void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::str
         context_summary += "（轻微）";
     }
     context_summary += "\n";
-    std::string persona = who.ai.ai_free_chat_prompt;
-    if( persona.empty() && who.ai.ai_prompt != basic_prompt ) {
-        persona = who.ai.ai_prompt;
+    // 天生性格倾向：仅无自定义人设时给出（有自定义人设时以人设为准，与主对话快照隐藏口径一致）
+    if( !ai_npc_has_custom_persona( who ) ) {
+        context_summary += "- 天生性格倾向：" +
+                           ai_npc_personality_qualitative( who.personality ) + "\n";
     }
-    if( persona.empty() && who.myclass.is_valid() ) {
-        persona = who.myclass->get_job_description();
+    context_summary += std::string( "- 性别：" ) + ( who.male ? "男" : "女" ) + "\n";
+    if( who.is_following() ) {
+        context_summary += "- 与玩家的同行关系：正在同行跟随玩家\n";
+    } else if( who.is_ally( get_player_character() ) ) {
+        context_summary += "- 与玩家的同行关系：玩家的盟友（当前未在同行跟随）\n";
+    } else {
+        context_summary += "- 与玩家的同行关系：无同行或盟友关系的独立角色\n";
     }
-    if( !persona.empty() ) {
-        context_summary += "- 性格与人设摘要：" + em_clip( em_clean_line( persona ), 80 ) + "\n";
+    if( ai_npc_has_custom_persona( who ) ) {
+        // 有自定义人设：只取人设摘要，不再附原版职业名或职业描述，避免两套身份设定冲突
+        const std::string persona = !who.ai.ai_free_chat_prompt.empty() ?
+                                    who.ai.ai_free_chat_prompt : who.ai.ai_prompt;
+        context_summary += "- 性格与人设摘要：" +
+                           em_clip( em_clean_line( persona ), 240 ) + "\n";
+    } else {
+        const bool has_real_job = who.myclass.is_valid() &&
+                                  who.myclass.str() != "NC_NONE" &&
+                                  who.myclass.str() != "NC_NONE_HARDENED";
+        if( has_real_job ) {
+            context_summary += "- 职业身份：" + who.myclass->get_name() + "\n";
+            const std::string job_desc = em_clean_line( who.myclass->get_job_description() );
+            if( !job_desc.empty() ) {
+                context_summary += "- 性格与职业背景：" + em_clip( job_desc, 160 ) + "\n";
+            }
+        }
+        // 走到这里 ai_prompt 必为空或默认润色模板，没有可另附的自定义人设摘要
     }
 
     ai_emotion_job job;
     job.npc_id = who.getID();
     job.npc_name = who.get_name();
+    job.npc_is_male = who.male;
     job.turn = now_turn;
     job.day = now_day;
     job.player_msg = em_clip( player_msg, 800 );
@@ -2382,6 +2415,7 @@ void ai_emotion_poll( std::vector<ai_emotion_poll_notice> *out_notices )
             ai_emotion_poll_notice notice;
             notice.npc_id = finished_job.npc_id;
             notice.npc_name = finished_job.npc_name;
+            notice.npc_is_male = finished_job.npc_is_male;
             notice.failed = true;
             ch.ui.state = ai_emotion_ui_status::failed;
             ch.ui.last_error = nres.error_message.empty() ? "网络错误" : nres.error_message;
@@ -2528,6 +2562,7 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
                                ( n.npc_id == active_npc_id || active_npc_id.get_value() == 0 );
         if( n.failed ) {
             // 失败提示带具体原因，窗口内仅 1 行淡红字不连刷；原因已剥掉 NPC 名前缀
+            const char *npc_pron = n.npc_is_male ? "他" : "她";
             std::string body = !n.fail_reason.empty() ? n.fail_reason :
                                ( n.text.empty() ? "未知原因" : n.text );
             if( n.fail_reason.empty() && !n.npc_name.empty() ) {
@@ -2539,8 +2574,8 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
             }
             if( in_window ) {
                 d_win->add_to_history(
-                    string_format( _( "（本轮情绪变化未能评估：%s，未影响她的关系数值。）" ),
-                                   body.c_str() ), c_light_red );
+                    string_format( _( "（本轮情绪变化未能评估：%s，未影响%s的关系数值。）" ),
+                                   body.c_str(), npc_pron ), c_light_red );
             } else {
                 std::string msg = n.text.empty() ? body : n.text;
                 if( !n.npc_name.empty() && msg.find( n.npc_name ) == std::string::npos ) {
@@ -2560,7 +2595,9 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
         } else if( n.triggered_hostile && !n.settled ) {
             // 不可交谈导致的取消（非本次结算翻脸但已敌对/逃跑）：输出原因并触发关窗
             if( in_window ) {
-                d_win->add_to_history( _( "（她已经不愿意继续和你交谈了。）" ), c_light_red );
+                d_win->add_to_history(
+                    string_format( _( "（%s已经不愿意继续和你交谈了。）" ),
+                                   n.npc_is_male ? "他" : "她" ), c_light_red );
             } else {
                 add_msg( m_bad, "%s", n.text );
             }
@@ -2573,12 +2610,17 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
                 ai_emotion_refresh_sidebar_text( *d_win, n );
                 // 正文只在预警/翻脸时写原版旁白风短句；普通心情与数值变化交给台词、表情与侧栏
                 if( n.triggered_hostile ) {
-                    d_win->add_to_history( _( "她已经无法再忍受你，不愿再跟你继续交谈了。" ), c_light_red );
+                    d_win->add_to_history(
+                        string_format( _( "%s已经无法再忍受你，不愿再跟你继续交谈了。" ),
+                                       n.npc_is_male ? "他" : "她" ), c_light_red );
                 } else if( n.warning_level == 2 ) {
-                    d_win->add_to_history( _( "你看得出，她已经快按捺不住火气，到了忍耐的极限。" ),
-                                           c_light_red );
+                    d_win->add_to_history(
+                        string_format( _( "你看得出，%s已经快按捺不住火气，到了忍耐的极限。" ),
+                                       n.npc_is_male ? "他" : "她" ), c_light_red );
                 } else if( n.warning_level == 1 ) {
-                    d_win->add_to_history( _( "你看得出，她正在竭力压着火气。" ), c_yellow );
+                    d_win->add_to_history(
+                        string_format( _( "你看得出，%s正在竭力压着火气。" ),
+                                       n.npc_is_male ? "他" : "她" ), c_yellow );
                 }
             } else if( n.has_change || n.warning_level > 0 || n.triggered_hostile ) {
                 add_msg( "%s", n.text.c_str() );

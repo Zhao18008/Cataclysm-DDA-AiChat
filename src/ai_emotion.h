@@ -199,6 +199,8 @@ void ai_emotion_build_judge_prompts( const std::string &npc_name,
 struct ai_emotion_job {
     character_id npc_id;
     std::string npc_name;
+    // 入队时 NPC 的性别（玩家可见旁白按此选「他/她」）
+    bool npc_is_male = false;
     int turn = 0;
     int day = 0;
     std::string player_msg;
@@ -222,6 +224,8 @@ struct ai_emotion_ui_status {
 struct ai_emotion_poll_notice {
     character_id npc_id;
     std::string npc_name;
+    // 对应任务的 NPC 性别（玩家可见旁白按此选「他/她」）
+    bool npc_is_male = false;
     bool has_change = false;
     bool failed = false;
     bool rollback_blocked = false;

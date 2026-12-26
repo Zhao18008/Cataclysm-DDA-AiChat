@@ -1558,3 +1558,188 @@ TEST_CASE( "ai_emotion_review_fix_anger_cap_daily_unlock_and_apology_cool", "[ai
     CHECK( down_c.mood == ai_emotion_mood::angry );
     CHECK( down_c.mood_intensity == 35 );
 }
+
+TEST_CASE( "ai_emotion_gender_neutral_prompt_and_judge_identity_rules", "[ai_emotion]" )
+{
+    // 1) 裁判 system：人设/同行两条判定说明存在、无人称代词「她」、无阿拉伯数字
+    std::string sys, user;
+    ai_emotion_build_judge_prompts( "测试NPC", "- 当前对玩家的关系档位：友好\n", "玩家的话", "NPC的回复",
+                                    {}, sys, user );
+    CHECK( sys.find( "结合人设与身份判断分寸" ) != std::string::npos );
+    CHECK( sys.find( "结合同行关系理解玩笑与冒犯" ) != std::string::npos );
+    CHECK( sys.find( "在其心中" ) != std::string::npos );
+    CHECK( sys.find( "在她心中" ) == std::string::npos );
+    CHECK( sys.find_first_of( "0123456789" ) == std::string::npos );
+    // 原有严重冒犯定义与拒绝后越界判定保持原样
+    CHECK( sys.find( "若上一轮 NPC 已明确拒绝或警告、本轮玩家仍继续同类行为，应判 severe_offense=true 且 anger_tier 给 up_clear" ) != std::string::npos );
+
+    // 2) 注入段忍耐状态去第三人称：极限档与次档文案
+    npc_opinion op;
+    npc_personality pers;
+    pers.aggression = 10;
+    ai_emotion_state limit;
+    limit.mood = ai_emotion_mood::annoyed;
+    limit.mood_intensity = 40;
+    limit.mood_reason = "被反复冒犯";
+    limit.offense_streak = 3;
+    limit.last_eval_turn = 5;
+    const std::string sec_limit = ai_emotion_format_prompt_section( limit, op, pers, 5, false );
+    CHECK( sec_limit.find( "- 忍耐状态：已接近忍耐极限\n" ) != std::string::npos );
+    CHECK( sec_limit.find( "她" ) == std::string::npos );
+    CHECK( sec_limit.find( "演绎要求：" ) != std::string::npos );
+    CHECK( sec_limit.find( "表现方式贴合你自己的性格与说话习惯" ) != std::string::npos );
+    CHECK( sec_limit.find_first_of( "0123456789" ) == std::string::npos );
+
+    ai_emotion_state mild = limit;
+    mild.offense_streak = 1;
+    const std::string sec_mild = ai_emotion_format_prompt_section( mild, op, pers, 5, false );
+    CHECK( sec_mild.find( "- 忍耐状态：你的耐心已不如从前\n" ) != std::string::npos );
+    CHECK( sec_mild.find( "她" ) == std::string::npos );
+    const std::string pro_mild = ai_emotion_format_prompt_section( mild, op, pers, 5, true );
+    CHECK( pro_mild.find( "；你的耐心已不如从前，按此刻心情回应" ) != std::string::npos );
+    CHECK( pro_mild.find( "她" ) == std::string::npos );
+    CHECK( pro_mild.find_first_of( "0123456789#" ) == std::string::npos );
+
+    // 3) 性别字段默认值
+    ai_emotion_poll_notice notice;
+    CHECK_FALSE( notice.npc_is_male );
+    ai_emotion_job job;
+    CHECK_FALSE( job.npc_is_male );
+}
+
+TEST_CASE( "ai_emotion_personality_qualitative_and_judge_personality_rule", "[ai_emotion]" )
+{
+    // 四维性格定性串：复用 npc_state_to_string 同一词表，clamp 到 -10~10，不含阿拉伯数字
+    npc_personality p;
+    p.aggression = -5;
+    p.bravery = 6;
+    p.collector = 0;
+    p.altruism = 4;
+    const std::string q = ai_npc_personality_qualitative( p );
+    CHECK( q == "攻击性：逆来顺受、勇敢：悍不畏死、收集癖：平常、利他：乐于助人" );
+    CHECK( q.find_first_of( "0123456789" ) == std::string::npos );
+
+    // 越界值 clamp 到标称范围（防模组把性格值顶到 127）
+    npc_personality over;
+    over.aggression = 127;
+    over.bravery = -128;
+    over.collector = 9;
+    over.altruism = -9;
+    const std::string q_over = ai_npc_personality_qualitative( over );
+    CHECK( q_over.find( "攻击性：好斗" ) != std::string::npos );
+    CHECK( q_over.find( "勇敢：胆怯" ) != std::string::npos );
+    CHECK( q_over.find( "收集癖：极度囤积" ) != std::string::npos );
+    CHECK( q_over.find( "利他：极度自私" ) != std::string::npos );
+    CHECK( q_over.find_first_of( "0123456789" ) == std::string::npos );
+
+    // 维度下标与 npc_state_to_string 同源：0/1/2/3 顺序一致，越界下标落到利他
+    CHECK( std::string( ai_personality_word( 0, 5 ) ) == "好斗" );
+    CHECK( std::string( ai_personality_word( 1, -5 ) ) == "胆怯" );
+    CHECK( std::string( ai_personality_word( 2, 3 ) ) == "爱囤物" );
+    CHECK( std::string( ai_personality_word( 3, 3 ) ) == "乐于助人" );
+    CHECK( std::string( ai_personality_word( 99, 0 ) ) == "平常" );
+
+    // 裁判 system 含天生性格判定说明且仍无阿拉伯数字
+    std::string sys, user;
+    ai_emotion_build_judge_prompts( "测试NPC", "- 当前对玩家的关系档位：友好\n", "玩家的话", "NPC的回复",
+                                    {}, sys, user );
+    CHECK( sys.find( "结合天生性格理解反应强度" ) != std::string::npos );
+    CHECK( sys.find( "不放宽明确拒绝后仍越界的严重冒犯判定" ) != std::string::npos );
+    CHECK( sys.find( "不逆来顺受" ) == std::string::npos );
+    CHECK( sys.find_first_of( "0123456789" ) == std::string::npos );
+}
+
+TEST_CASE( "ai_polish_basic_prompt_and_paren_label_extraction", "[ai_emotion]" )
+{
+    // 1) 括号档位词提取：中文全角括号优先，英文半角括号兼容，无括号返回空串
+    CHECK( ai_extract_paren_label( "信任：3（较信任）；" ) == "较信任" );
+    CHECK( ai_extract_paren_label( "Trust: -3 (Untrusting);\n" ) == "Untrusting" );
+    CHECK( ai_extract_paren_label( "没有括号的一行" ) == "" );
+    CHECK( ai_extract_paren_label( "愤怒：0（模棱两可）。" ) == "模棱两可" );
+    // 只有左括号没有右括号时不误取
+    CHECK( ai_extract_paren_label( "信任：3（半截" ) == "" );
+    CHECK( ai_extract_paren_label( "Trust: -3 (半截" ) == "" );
+
+    // 2) 润色模板为用户定稿文案：新标题、新性格项、四维标题，旧措辞不残留
+    CHECK( basic_prompt.find( "# 你的任务" ) != std::string::npos );
+    CHECK( basic_prompt.find( "# 润色的分寸" ) != std::string::npos );
+    CHECK( basic_prompt.find( "## npc对玩家的态度（四维关系倾向，数值越高该项越强）" ) != std::string::npos );
+    CHECK( basic_prompt.find( "- 利他：%s" ) != std::string::npos );
+    CHECK( basic_prompt.find( "- 攻击性：%s" ) != std::string::npos );
+    CHECK( basic_prompt.find( "良心" ) == std::string::npos );
+    CHECK( basic_prompt.find( "侵略性" ) == std::string::npos );
+    CHECK( basic_prompt.find( "# 你是谁" ) == std::string::npos );
+    // 除 13 个 %s 外不能有未转义的 %（fill_prompt 按位置填参，个数或顺序错会直接崩）
+    std::size_t placeholders = 0;
+    for( std::size_t pos = basic_prompt.find( "%s" ); pos != std::string::npos;
+         pos = basic_prompt.find( "%s", pos + 2 ) ) {
+        placeholders++;
+    }
+    CHECK( placeholders == 13 );
+    CHECK( basic_prompt.find( '%' ) == basic_prompt.find( "%s" ) );
+    for( std::size_t pos = basic_prompt.find( '%' ); pos != std::string::npos;
+         pos = basic_prompt.find( '%', pos + 1 ) ) {
+        CHECK( basic_prompt.compare( pos, 2, "%s" ) == 0 );
+    }
+
+    // 3) 旧存档兼容：空串 / 新版 basic_prompt / 旧版 basic_prompt（打开过编辑提示词但没改字）
+    //    都算默认润色模板；玩家改过一个字的模板不算默认，不能误判成自定义人设
+    CHECK( ai_is_default_polish_template( "" ) );
+    CHECK( ai_is_default_polish_template( basic_prompt ) );
+    const std::string legacy_probe =
+    "# 你是谁 \n"
+    "- 你是一个只会润色文本的AI，绝对服从命令，像一个流水线一样，接受用户输入的文本，并将润色后的文本返回。 \n"
+    "# 你绝对要遵守的核心规则 \n"
+    "- 你的任务是扮演npc，并基于npc角色设定和额外环境信息，对npc固定回复内容进行符合逻辑与性格的“润色扩写”，使其更加生动自然。\n"
+    "- 你要始终明白，用户提供的是你所扮演的npc说的话。\n"
+    "# 你接收的输入\n"
+    "- 用户会给你提供npc的固定回复内容。\n"
+    "# 你绝对要遵守的输出结果 \n"
+    "- 你最终只需要将润色后的文本返回。并且绝对不能添加除了被润色文本之外的内容。 我不需要你返回思考过程、对用户恭维的话语。\n"
+    "- 润色后的文本必须使用简体中文。若必须出现英文（专有名词、缩略语等），在英文后用中文括号标注中文含义，格式如「YES（是）」。\n"
+    "# 已知的游戏数据信息 \n"
+    "## npc的基本信息 \n"
+    "- 姓名：%s \n"
+    "- 性别：%s \n"
+    "- 职业：%s \n"
+    "- 勇敢：%s \n"
+    "- 良心：%s \n"
+    "- 侵略性：%s \n"
+    "## npc对玩家的态度 \n"
+    "- 信任：%s \n"
+    "- 恐惧：%s \n"
+    "- 功利性地衡量玩家的价值：%s \n"
+    "- 愤怒：%s \n"
+    "## 玩家的基本信息 \n"
+    "- 姓名：%s \n"
+    "- 性别：%s \n"
+    "## 周围的情况 \n"
+    "- 是否有可见的敌人：%s";
+    CHECK( legacy_probe != basic_prompt );
+    CHECK( ai_is_default_polish_template( legacy_probe ) );
+    // 只差一个字（玩家在旧模板上微调过）必须判为自定义，不能吞掉
+    std::string legacy_edited = legacy_probe;
+    const std::size_t edit_pos = legacy_edited.find( "良心" );
+    REQUIRE( edit_pos != std::string::npos );
+    legacy_edited.replace( edit_pos, std::string( "良心" ).size(), "良心X" );
+    CHECK_FALSE( ai_is_default_polish_template( legacy_edited ) );
+    // 新版模板加一个换行 / 只保留片段也不算默认
+    CHECK_FALSE( ai_is_default_polish_template( basic_prompt + "\n" ) );
+    CHECK_FALSE( ai_is_default_polish_template( "你是一个只会润色文本的AI" ) );
+    CHECK_FALSE( ai_is_default_polish_template( "自定义人设文本" ) );
+
+    // 4) 组合口径：ai_npc_has_custom_persona 把空串/新旧默认模板都当「无自定义人设」
+    npc probe = make_test_npc( "模板探针", 901 );
+    probe.ai.ai_free_chat_prompt.clear();
+    probe.ai.ai_prompt.clear();
+    CHECK_FALSE( ai_npc_has_custom_persona( probe ) );
+    probe.ai.ai_prompt = basic_prompt;
+    CHECK_FALSE( ai_npc_has_custom_persona( probe ) );
+    probe.ai.ai_prompt = legacy_probe;
+    CHECK_FALSE( ai_npc_has_custom_persona( probe ) );
+    probe.ai.ai_prompt = legacy_edited;
+    CHECK( ai_npc_has_custom_persona( probe ) );
+    probe.ai.ai_prompt.clear();
+    probe.ai.ai_free_chat_prompt = "自定义人设文本";
+    CHECK( ai_npc_has_custom_persona( probe ) );
+}
