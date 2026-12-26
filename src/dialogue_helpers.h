@@ -77,6 +77,9 @@ struct talk_effect_fun_t {
     private:
         func function;
         likely_rewards_t likely_rewards;
+        // 仅当由 talkfunction_ptr 构造时记录原函数指针，供外部精确识别原版 effect（如闲聊）；
+        // std::function / 其它构造形式为 nullptr。
+        talkfunction_ptr raw_func_ptr = nullptr;
 
     public:
         talk_effect_fun_t() = default;
@@ -86,6 +89,9 @@ struct talk_effect_fun_t {
         static talk_effect_fun_t from_arithmetic( const JsonObject &jo, std::string_view member,
                 bool no_result );
 
+        talkfunction_ptr get_raw_func() const {
+            return raw_func_ptr;
+        }
         likely_rewards_t &get_likely_rewards();
         void operator()( dialogue &d ) const {
             if( !function ) {

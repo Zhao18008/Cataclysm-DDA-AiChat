@@ -14,6 +14,7 @@
 
 #include "ai_cfg.h"
 #include "ai_context.h"
+#include "ai_emotion.h"
 #include "ai_proactive.h"
 #include "calendar.h"
 #include "cata_path.h"
@@ -1224,10 +1225,10 @@ std::string format_expression_badge( const std::string &label, const std::string
     return label + " [" + source + "]";
 }
 
-// 刷新侧栏士气：只显示档位描述词（如「感觉很棒」），不带数值（2026-12-23 用户定，为在 36 列侧栏内同框）。
-// 前缀「士气:」与布局由 dialogue_win.cpp 绘制，颜色按 morale_word_color( morale ) 档位映射。
-// 严格复用 talk_to 原有的 morale 读取方式；解除「!expression_label.empty()」绑定，
-// 无表情包的 NPC 也统一展示士气；who == nullptr 时清空，防止残留上一位 NPC 的士气。
+// 刷新侧栏「心情:」行：统一显示决策走 ai_emotion_dialogue_mood_display——
+// 情绪开关开启且读到非未来记录时显示第 1 层具体情绪词（如「很生气」）与情绪色；
+// 否则回落原版 morale 档位词（morale_word）与档位色。后台评估中词尾追加「…」不改色。
+// 前缀「心情:」与布局由 dialogue_win.cpp 绘制；who == nullptr 时清空，防止残留上一位 NPC 的显示。
 
 void update_dialogue_expression_mood( dialogue_window &d_win, const npc *who )
 {
@@ -1235,8 +1236,10 @@ void update_dialogue_expression_mood( dialogue_window &d_win, const npc *who )
         d_win.set_expression_mood( "" );
         return;
     }
-    const int morale = who->get_morale_level();
-    d_win.set_expression_mood( morale_word( morale ), morale_word_color( morale ) );
+    std::string word;
+    nc_color col = c_light_gray;
+    ai_emotion_dialogue_mood_display( who, word, col );
+    d_win.set_expression_mood( word, col );
 }
 
 // 按标签切图：命中且槽号变化时拿独占新纹理交给 dialogue_window（它独占销毁），并即时重绘。
@@ -1368,13 +1371,13 @@ void dialogue_window::draw_character_sidebar( const std::string &npc_name )
                                         : std::max( 1, sidebar_width - 2 );
     int text_y = 2 + portrait_height_cells;
 
-    // 状态行：左右与立绘内缘对齐，左「关系:词」右「士气:词」，冒号后无空格。
+    // 状态行：左右与立绘内缘对齐，左「关系:词」右「心情:词」，冒号后无空格。
     // 窄窗兜底：两段放不下时自动回退为上下两行，绝不重叠或截断。
     const int status_left_x = 2;
     const int status_right_excl = portrait_w;              // 右内缘（不含）
     const int status_avail_w = std::max( 1, status_right_excl - status_left_x );
     const std::string rel_prefix = "关系:";
-    const std::string mood_prefix = "士气:";
+    const std::string mood_prefix = "心情:";
     const int rel_prefix_w = utf8_width( rel_prefix );
     const int mood_prefix_w = utf8_width( mood_prefix );
     const int rel_val_w = utf8_width( relationship );
@@ -1417,12 +1420,8 @@ void dialogue_window::draw_character_sidebar( const std::string &npc_name )
         }
     }
 
-    // 心情状态行（情绪系统）：仅在设置非空文本时绘制，受底部边界保护且按列宽安全截断
-    if( !ai_emotion_line.empty() && text_y < getmaxy( d_win ) - 1 ) {
-        trim_and_print( d_win, point( status_left_x, text_y ), status_avail_w,
-                        ai_emotion_line_color, ai_emotion_line );
-        ++text_y;
-    }
+    // 第 1 层情绪与 morale 已合并为上方单行「心情:词」，不再另起一行绘制 ai_emotion_line
+    // （字段保留不删，避免改动 dialogue_win.h 牵连大量编译；内容统一写入 expression_mood）。
 
     input_context ctxt( "DIALOGUE_CHOOSE_RESPONSE" );
     nc_color cur_color = c_magenta;

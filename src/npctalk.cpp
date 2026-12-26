@@ -3198,6 +3198,11 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
     const bool success = chosen.trial.roll( *this );
     talk_effect_t const &effects = success ? chosen.success : chosen.failure;
     talk_topic ret_topic =  effects.apply( *this );
+    // 原版对话选项的士气联动：只加/减 morale 来源点，不改 op_of_u、不干预 make_angry 逻辑
+    if( npc *resp_npc = actor( true ) ? actor( true )->get_npc() : nullptr ) {
+        ai_hooks::on_dialogue_response_morale( *resp_npc, effects, success,
+                                                chosen.trial.type, &d_win );
+    }
     talk_effect_t::update_missions( *this );
     return ret_topic;
 }
@@ -3401,6 +3406,7 @@ static talk_topic load_inline_topic( const JsonObject &jo, std::string_view src 
 
 talk_effect_fun_t::talk_effect_fun_t( const talkfunction_ptr &ptr )
 {
+    raw_func_ptr = ptr;
     function = [ptr]( dialogue const & d ) {
         if( d.actor( true )->get_npc() ) {
             ptr( *d.actor( true )->get_npc() );
@@ -3410,6 +3416,7 @@ talk_effect_fun_t::talk_effect_fun_t( const talkfunction_ptr &ptr )
 
 talk_effect_fun_t::talk_effect_fun_t( const std::function<void( npc &p )> &ptr )
 {
+    raw_func_ptr = nullptr;
     function = [ptr]( dialogue const & d ) {
         if( d.actor( true )->get_npc() ) {
             ptr( *d.actor( true )->get_npc() );

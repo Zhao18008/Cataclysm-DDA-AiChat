@@ -1967,9 +1967,108 @@ TEST_CASE( "ai_emotion_terminology_emotion_vs_mood", "[ai_emotion]" )
     CHECK( sec.find( "此刻即时情绪：" ) != std::string::npos );
     CHECK( sec.find( "此刻心情" ) == std::string::npos );
     CHECK( sec.find( "此刻即时心情" ) == std::string::npos );
-    CHECK( sec.find( "按上方身体「心情」档位词" ) != std::string::npos );
+    // 第 1 层情绪已投影进原版 morale：提示词改为正向说明「心情」数值与即时情绪相互印证
+    CHECK( sec.find( "上方身体状态中的「心情」数值正反映了你此刻的整体心情好坏" ) != std::string::npos );
+    CHECK( sec.find( "按上方身体「心情」档位词" ) == std::string::npos );
     const std::string pro = ai_emotion_format_prompt_section( st, op, pers, 5, true );
     CHECK( pro.find( "你此刻情绪" ) != std::string::npos );
     CHECK( pro.find( "按此刻情绪回应" ) != std::string::npos );
     CHECK( pro.find( "此刻心情" ) == std::string::npos );
+}
+
+TEST_CASE( "ai_emotion_morale_projection_mapping", "[ai_emotion]" )
+{
+    // 情绪 -> 原版 morale 加成映射：九种情绪 × 三档强度
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::calm, 80 ) == 0 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 0 ) == 0 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 10 ) == 8 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 40 ) == 16 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 80 ) == 25 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::warm, 10 ) == 8 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::warm, 40 ) == 16 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::warm, 80 ) == 25 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::grateful, 10 ) == 10 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::grateful, 40 ) == 18 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::grateful, 80 ) == 28 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::shy, 10 ) == 5 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::shy, 40 ) == 10 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::shy, 80 ) == 16 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::sad, 10 ) == -8 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::sad, 40 ) == -16 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::sad, 80 ) == -25 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::annoyed, 10 ) == -8 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::annoyed, 40 ) == -16 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::annoyed, 80 ) == -25 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::afraid, 10 ) == -8 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::afraid, 40 ) == -16 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::afraid, 80 ) == -25 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 10 ) == -12 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 40 ) == -24 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 80 ) == -35 );
+    // 强度边界：<30 轻 / 30~59 中 / >=60 强；越界 clamp
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 29 ) == -12 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 30 ) == -24 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 59 ) == -24 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 60 ) == -35 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, -5 ) == 0 );
+    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 200 ) == 25 );
+
+    // 剩余情绪维持小时数：与每小时 -15 强度对齐，向上取整，夹在 [1,7]
+    CHECK( ai_emotion_morale_duration_hours( 0 ) == 1 );
+    CHECK( ai_emotion_morale_duration_hours( 1 ) == 1 );
+    CHECK( ai_emotion_morale_duration_hours( 15 ) == 1 );
+    CHECK( ai_emotion_morale_duration_hours( 16 ) == 2 );
+    CHECK( ai_emotion_morale_duration_hours( 30 ) == 2 );
+    CHECK( ai_emotion_morale_duration_hours( 31 ) == 3 );
+    CHECK( ai_emotion_morale_duration_hours( 90 ) == 6 );
+    CHECK( ai_emotion_morale_duration_hours( 100 ) == 7 );
+    CHECK( ai_emotion_morale_duration_hours( 200 ) == 7 );
+}
+
+TEST_CASE( "ai_emotion_morale_sidebar_display_rule", "[ai_emotion]" )
+{
+    // 开关关闭：回落原版 morale 档位词与档位色
+    const ai_emotion_sidebar_mood off = ai_emotion_sidebar_mood_display(
+            false, true, false, ai_emotion_mood::angry, 85, 0, 0, 45 );
+    CHECK( off.word == "非常开心" );
+    CHECK( off.color == morale_word_color( 45 ) );
+    // 加载不到（missing）/ 未来记录：同样回落 morale 档位词
+    const ai_emotion_sidebar_mood missing = ai_emotion_sidebar_mood_display(
+            true, false, false, ai_emotion_mood::angry, 85, 0, 0, -25 );
+    CHECK( missing.word == "感到不快" );
+    CHECK( missing.color == morale_word_color( -25 ) );
+    const ai_emotion_sidebar_mood future = ai_emotion_sidebar_mood_display(
+            true, true, true, ai_emotion_mood::angry, 85, 0, 0, 12 );
+    CHECK( future.word == "感觉不错" );
+    CHECK( future.color == morale_word_color( 12 ) );
+
+    // 开关开且读到非未来记录：显示第 1 层具体情绪词与情绪色
+    const ai_emotion_sidebar_mood on = ai_emotion_sidebar_mood_display(
+            true, true, false, ai_emotion_mood::angry, 85, 0, 0, -5 );
+    CHECK( on.word == "很生气" );
+    CHECK( on.color == ai_emotion_color_for( ai_emotion_mood::angry ) );
+    // 绝不出现旧前缀「士气:」或旧标签「情绪:」
+    CHECK( on.word.find( "士气:" ) == std::string::npos );
+    CHECK( on.word.find( "情绪:" ) == std::string::npos );
+
+    // 后台评估中（active 或 queued）词尾追加「…」且不改色
+    const ai_emotion_sidebar_mood active = ai_emotion_sidebar_mood_display(
+            true, true, false, ai_emotion_mood::angry, 85, 1, 0, -5 );
+    CHECK( active.word == "很生气…" );
+    CHECK( active.color == ai_emotion_color_for( ai_emotion_mood::angry ) );
+    const ai_emotion_sidebar_mood queued = ai_emotion_sidebar_mood_display(
+            true, true, false, ai_emotion_mood::happy, 45, 0, 2, 0 );
+    CHECK( queued.word == "挺开心…" );
+    // 兜底 morale 档位词时同样可带省略号
+    const ai_emotion_sidebar_mood off_pending = ai_emotion_sidebar_mood_display(
+            false, false, false, ai_emotion_mood::calm, 0, 0, 1, 0 );
+    CHECK( off_pending.word == "感到平静…" );
+    CHECK( off_pending.color == morale_word_color( 0 ) );
+
+    // 运行时版本：who == nullptr 时清空词
+    std::string word = "残留";
+    nc_color col = c_red;
+    ai_emotion_dialogue_mood_display( nullptr, word, col );
+    CHECK( word.empty() );
+    CHECK( col == c_light_gray );
 }

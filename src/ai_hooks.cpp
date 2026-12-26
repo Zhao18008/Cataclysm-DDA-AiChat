@@ -25,15 +25,18 @@
 #include "character.h"
 #include "cursesdef.h"
 #include "dialogue.h"
+#include "dialogue_helpers.h"
 #include "dialogue_win.h"
 #include "filesystem.h"
 #include "game.h"
 #include "input.h"
 #include "input_context.h"
 #include "messages.h"
+#include "morale.h"
 #include "network.h"
 #include "npc.h"
 #include "npc_opinion.h"
+#include "npctalk.h"
 #include "options.h"
 #include "output.h"
 #include "path_info.h"
@@ -417,6 +420,8 @@ void show_emotion_info_panel( npc &who, dialogue_window &d_win )
                 lr.status == ai_emotion_load_status::ok, false, true );
             if( ok ) {
                 ai_emotion_clear_rollback_prompted( who.getID() );
+                // 清空/修复写盘成功后立即重写原版 morale 投影槽（清空即清掉旧投影，避免残留生气）
+                ai_emotion_sync_npc_morale( who, next, now_turn );
                 ai_emotion_refresh_sidebar( who, d_win );
                 const std::string done = menu.ret == 200 ?
                     _( "已把时间标记修复到当前回合，后续对话可正常累积情绪。" ) :
@@ -706,29 +711,12 @@ bool pump_emotion_in_topic_menu( dialogue_window &d_win, npc *npc_actor )
 
 void ai_emotion_refresh_sidebar( npc &who, dialogue_window &d_win )
 {
-    const int now_turn = to_turn<int>( calendar::turn );
-    const int turns_per_hour = std::max( 1, to_turns<int>( 1_hours ) );
-    std::string txt;
+    // 侧栏合并为单行「心情:」：开关开且读到非未来情绪记录时显示第 1 层具体情绪词（如「很生气」），
+    // 否则回落 morale 档位词；顺带按当前衰减态重写原版 morale 投影槽，保证数值与情绪一致。
+    std::string word;
     nc_color col = c_light_gray;
-    const bool enabled = ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED );
-    const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( who ) );
-    if( enabled && lr.status == ai_emotion_load_status::ok ) {
-        txt = "情绪:" + ai_emotion_sidebar_text( lr.state, now_turn, turns_per_hour );
-        if( !ai_emotion_is_from_future( lr.state, now_turn ) ) {
-            const ai_emotion_state decayed = ai_emotion_preview_state( lr.state, now_turn, turns_per_hour );
-            col = ai_emotion_color_for( decayed.mood );
-        }
-    }
-    const ai_emotion_ui_status us = ai_emotion_get_ui_status( who.getID() );
-    if( txt.empty() && (!enabled || us.state == ai_emotion_ui_status::idle) ) {
-        d_win.set_ai_emotion_line( "", c_light_gray );
-        return;
-    }
-    // 后台仍在评估时仅在末尾追加省略号，不覆盖情绪本身的颜色
-    if( us.active_count > 0 || us.queued_count > 0 ) {
-        txt += "…";
-    }
-    d_win.set_ai_emotion_line( txt, col );
+    ai_emotion_dialogue_mood_display( &who, word, col );
+    d_win.set_expression_mood( word, col );
 }
 
 void update_dialogue_affection( npc &who, dialogue_window &d_win )
@@ -740,6 +728,89 @@ void update_dialogue_affection( npc &who, dialogue_window &d_win )
     ai_emotion_refresh_sidebar( who, d_win );
     // 好感派生分与档位口径统一收口在 ai_emotion.cpp，与 prompt 注入保持一致
     d_win.set_affection_score( ai_calc_affection( who.op_of_u ) );
+}
+
+void on_dialogue_response_morale( npc &np, const talk_effect_t &eff, bool success,
+                                  talk_trial_type trial_type, dialogue_window *d_win )
+{
+    if( !ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
+        return;
+    }
+    static const morale_type morale_chat( "morale_chat" );
+    static const morale_type morale_chat_uncaring( "morale_chat_uncaring" );
+    static const morale_type morale_support( "morale_support" );
+    static const morale_type morale_moodswing( "morale_moodswing" );
+
+    const int now_turn = to_turn<int>( calendar::turn );
+    const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( np ) );
+    const ai_emotion_state st = lr.status == ai_emotion_load_status::ok ? lr.state : ai_emotion_state{};
+    ai_emotion_sync_npc_morale( np, st, now_turn );
+
+    // 识别原版闲聊：effect 列表里含 talk_function::morale_chat_activity
+    bool is_chat = false;
+    for( const talk_effect_fun_t &e : eff.effects ) {
+        if( e.get_raw_func() == &talk_function::morale_chat_activity ) {
+            is_chat = true;
+            break;
+        }
+    }
+
+    const char *npc_pron = np.male ? "他" : "她";
+    if( is_chat ) {
+        // (A) 原版闲聊按当前合成心情（含投影与其它原版来源）加减士气
+        const int m = np.get_morale_level();
+        if( m >= 10 ) {
+            np.add_morale( morale_chat, 5, 10, 2_hours, 1_hours, false );
+        } else if( m <= -10 ) {
+            np.add_morale( morale_chat_uncaring, -6, -15, 2_hours, 1_hours, false );
+            // (C) 心情差时给一条冷淡旁白提示
+            if( d_win != nullptr ) {
+                if( m <= -20 ) {
+                    d_win->add_to_history(
+                        string_format( _( "%s此刻心情很差，只是勉强应付着你的搭话。" ), npc_pron ),
+                        c_light_red );
+                } else {
+                    d_win->add_to_history(
+                        string_format( _( "%s兴致不高，回应有些敷衍。" ), npc_pron ), c_yellow );
+                }
+            }
+        }
+        return;
+    }
+
+    // (B) 原版夸/哄/损等社交话术：排除闲聊后按 trial 类型与 opinion 方向小幅加减士气
+    const bool has_opinion = eff.opinion.trust != 0 || eff.opinion.value != 0 ||
+                             eff.opinion.fear != 0 || eff.opinion.anger != 0;
+    const bool social_trial = trial_type == TALK_TRIAL_LIE || trial_type == TALK_TRIAL_PERSUADE ||
+                              trial_type == TALK_TRIAL_INTIMIDATE;
+    if( !social_trial && !has_opinion ) {
+        return;
+    }
+    if( trial_type == TALK_TRIAL_INTIMIDATE ) {
+        if( success ) {
+            np.add_morale( morale_moodswing, -4, -8, 60_minutes, 30_minutes, false );
+        } else {
+            np.add_morale( morale_moodswing, -3, -8, 60_minutes, 30_minutes, false );
+        }
+        return;
+    }
+    const bool pos = ( eff.opinion.trust > 0 || eff.opinion.value > 0 ) && eff.opinion.anger <= 0;
+    const bool neg = eff.opinion.trust < 0 || eff.opinion.value < 0 || eff.opinion.anger > 0;
+    if( pos ) {
+        if( success ) {
+            np.add_morale( morale_support, 5, 10, 60_minutes, 30_minutes, false );
+        } else {
+            np.add_morale( morale_moodswing, -3, -8, 60_minutes, 30_minutes, false );
+        }
+    } else if( neg ) {
+        np.add_morale( morale_moodswing, -5, -12, 60_minutes, 30_minutes, false );
+    } else if( trial_type == TALK_TRIAL_PERSUADE || trial_type == TALK_TRIAL_LIE ) {
+        if( success ) {
+            np.add_morale( morale_support, 4, 10, 60_minutes, 30_minutes, false );
+        } else {
+            np.add_morale( morale_moodswing, -4, -10, 60_minutes, 30_minutes, false );
+        }
+    }
 }
 
 void polish_dialogue_response( dialogue &d, dialogue_window &d_win, std::string &challenge )

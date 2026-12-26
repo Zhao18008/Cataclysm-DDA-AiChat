@@ -11,6 +11,8 @@ class npc;
 class dialogue_window;
 class dialogue;
 class input_context;
+struct talk_effect_t;
+enum talk_trial_type : unsigned char;
 
 // ===== AI 子系统门面（官方文件唯一 include 的 AI 头）=====
 // 官方文件（npctalk.cpp / game.cpp / do_turn.cpp / main.cpp / npctrade.cpp / npc.cpp）
@@ -76,6 +78,13 @@ void note_trade_social( dialogue &d, int paid_cents );
 
 // NPC say() 社交前缀拼装：返回前缀串（如「张三对话后」），并按需就地修改 spoken_line 追加金额短语。
 std::string on_npc_say( const npc &who, std::string &spoken_line );
+
+// 原版对话选项的士气联动（不改 op_of_u、不干预 make_angry）：
+// 原版闲聊（effects 含 morale_chat_activity）按当前合成心情加减 morale_chat / morale_chat_uncaring，
+// 心情差时往对话窗写一条冷淡旁白；夸/哄/威胁等社交话术按成功与 opinion 方向加减
+// morale_support / morale_moodswing。总开关关闭时直接返回。
+void on_dialogue_response_morale( npc &np, const talk_effect_t &eff, bool success,
+                                  talk_trial_type trial_type, dialogue_window *d_win );
 
 } // namespace ai_hooks
 

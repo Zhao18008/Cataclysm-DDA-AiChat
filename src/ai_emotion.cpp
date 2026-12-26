@@ -1228,7 +1228,7 @@ std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
     if( !patience.empty() ) {
         out += "- 忍耐状态：" + patience + "\n";
     }
-    out += "- 演绎要求：本轮语气、亲疏分寸与身体边界优先按此刻即时情绪与忍耐状态表现，此条优先于其他设定中按上方身体「心情」档位词（如感觉很棒、感到不悦等）推定的情绪联动。长期关系好只代表彼此熟悉、事后更容易和好，不代表此刻可以无视对方当下的抗拒与情绪；若此刻情绪为生气、烦躁或害怕，应真实表现抗拒与不满，但表现方式贴合你自己的性格与说话习惯（例如克制内敛的人更可能沉默疏远、语气冷淡，直率急躁的人更可能直接呛声或发火），不必套用统一反应，也不必把一时情绪直接等同于彻底否定长期感情。\n";
+    out += "- 演绎要求：本轮语气、亲疏分寸与身体边界优先按此刻即时情绪与忍耐状态表现；上方身体状态中的「心情」数值正反映了你此刻的整体心情好坏，可与这里的即时情绪相互印证。长期关系好只代表彼此熟悉、事后更容易和好，不代表此刻可以无视对方当下的抗拒与情绪；若此刻情绪为生气、烦躁或害怕，应真实表现抗拒与不满，但表现方式贴合你自己的性格与说话习惯（例如克制内敛的人更可能沉默疏远、语气冷淡，直率急躁的人更可能直接呛声或发火），不必套用统一反应，也不必把一时情绪直接等同于彻底否定长期感情。\n";
     return out;
 }
 
@@ -1857,6 +1857,8 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
     }
 
     who->op_of_u += res.delta;
+    // 本轮情绪变化立即投影进原版 morale（官方简中「心情」），翻脸也照常写入（生气 -35 对应翻脸）
+    ai_emotion_sync_npc_morale( *who, st, now_turn );
     if( res.should_make_angry ) {
         em_turn_hostile_peaceful( *who );
     }
@@ -2245,6 +2247,135 @@ std::string ai_emotion_sidebar_text( const ai_emotion_state &state, int now_turn
     return ai_emotion_mood_word( decayed );
 }
 
+int ai_emotion_morale_bonus( ai_emotion_mood m, int intensity )
+{
+    const int v = clamp_i( intensity, 0, 100 );
+    if( m == ai_emotion_mood::calm || v <= 0 ) {
+        return 0;
+    }
+    const int tier = v < 30 ? 0 : ( v < 60 ? 1 : 2 );
+    switch( m ) {
+        case ai_emotion_mood::happy:
+        case ai_emotion_mood::warm: {
+            static const int vals[3] = { 8, 16, 25 };
+            return vals[tier];
+        }
+        case ai_emotion_mood::grateful: {
+            static const int vals[3] = { 10, 18, 28 };
+            return vals[tier];
+        }
+        case ai_emotion_mood::shy: {
+            static const int vals[3] = { 5, 10, 16 };
+            return vals[tier];
+        }
+        case ai_emotion_mood::sad:
+        case ai_emotion_mood::annoyed:
+        case ai_emotion_mood::afraid: {
+            static const int vals[3] = { -8, -16, -25 };
+            return vals[tier];
+        }
+        case ai_emotion_mood::angry: {
+            static const int vals[3] = { -12, -24, -35 };
+            return vals[tier];
+        }
+        case ai_emotion_mood::calm:
+        default:
+            return 0;
+    }
+}
+
+int ai_emotion_morale_duration_hours( int intensity )
+{
+    const int v = clamp_i( intensity, 0, 100 );
+    if( v <= 0 ) {
+        return 1;
+    }
+    // 向上取整对齐每小时 -15 强度：1..15 -> 1 小时，16..30 -> 2 小时，91..100 -> 7 小时
+    return clamp_i( ( v + 14 ) / 15, 1, 7 );
+}
+
+void ai_emotion_sync_npc_morale( npc &who, const ai_emotion_state &state, int now_turn )
+{
+    static const morale_type morale_feeling_good( "morale_feeling_good" );
+    static const morale_type morale_feeling_bad( "morale_feeling_bad" );
+    // 每次先清旧投影：杜绝异号残余互相抵扣与同号 sqrt 滚雪球
+    who.rem_morale( morale_feeling_good );
+    who.rem_morale( morale_feeling_bad );
+    if( !ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
+        return;
+    }
+    if( ai_emotion_is_from_future( state, now_turn ) ) {
+        return;
+    }
+    const ai_emotion_state decayed = ai_emotion_preview_state( state, now_turn, turns_per_hour_hint() );
+    if( decayed.mood == ai_emotion_mood::calm ) {
+        return;
+    }
+    const int bonus = ai_emotion_morale_bonus( decayed.mood, decayed.mood_intensity );
+    if( bonus == 0 ) {
+        return;
+    }
+    const int hours = ai_emotion_morale_duration_hours( decayed.mood_intensity );
+    const time_duration dur = time_duration::from_hours( hours );
+    // decay_start = duration：到期前不自行衰减，避免与原版每分钟 update_morale 双重扣减；
+    // capped=true 直接落 bonus，max_bonus 必须与 bonus 同号（内部 same_sign 判断）。
+    who.add_morale( bonus > 0 ? morale_feeling_good : morale_feeling_bad, bonus, bonus,
+                    dur, dur, true );
+}
+
+ai_emotion_sidebar_mood ai_emotion_sidebar_mood_display( bool enabled, bool status_ok, bool is_future,
+        ai_emotion_mood mood, int intensity, int active_count, int queued_count,
+        int morale_level )
+{
+    ai_emotion_sidebar_mood out;
+    if( enabled && status_ok && !is_future ) {
+        out.word = ai_emotion_mood_word_with_degree( mood, intensity );
+        out.color = ai_emotion_color_for( mood );
+    } else {
+        out.word = morale_word( morale_level );
+        out.color = morale_word_color( morale_level );
+    }
+    if( active_count > 0 || queued_count > 0 ) {
+        out.word += "…";
+    }
+    return out;
+}
+
+void ai_emotion_dialogue_mood_display( const npc *who, std::string &word, nc_color &color )
+{
+    word.clear();
+    color = c_light_gray;
+    if( who == nullptr ) {
+        return;
+    }
+    npc *npc_ref = const_cast<npc *>( who );
+    const bool enabled = ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED );
+    const int now_turn = to_turn<int>( calendar::turn );
+    const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( *npc_ref ) );
+    const bool ok = lr.status == ai_emotion_load_status::ok;
+    const ai_emotion_state st = ok ? lr.state : ai_emotion_state{};
+    // 顺带把投影槽刷新到当前衰减态，保证回落 morale_word 时数值也与情绪一致
+    ai_emotion_sync_npc_morale( *npc_ref, st, now_turn );
+    bool is_future = false;
+    ai_emotion_mood mood = ai_emotion_mood::calm;
+    int intensity = 0;
+    if( ok ) {
+        is_future = ai_emotion_is_from_future( lr.state, now_turn );
+        if( enabled && !is_future ) {
+            const ai_emotion_state dec = ai_emotion_preview_state( lr.state, now_turn,
+                                           turns_per_hour_hint() );
+            mood = dec.mood;
+            intensity = dec.mood_intensity;
+        }
+    }
+    const ai_emotion_ui_status us = ai_emotion_get_ui_status( who->getID() );
+    const ai_emotion_sidebar_mood d = ai_emotion_sidebar_mood_display( enabled, ok, is_future,
+                                     mood, intensity, us.active_count, us.queued_count,
+                                     who->get_morale_level() );
+    word = d.word;
+    color = d.color;
+}
+
 void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::string &npc_reply )
 {
     if( !ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
@@ -2582,15 +2713,22 @@ namespace ai_hooks
 static void ai_emotion_refresh_sidebar_text( dialogue_window &d_win,
         const ai_emotion_poll_notice &n )
 {
-    // 由结构化结算字段构造临时状态复用统一前缀规则（notice 里的 acc 已是结算后值）
-    ai_emotion_state s;
-    s.mood = n.mood;
-    s.mood_intensity = n.mood_intensity;
-    s.trust_acc = n.trust_acc;
-    s.value_acc = n.value_acc;
-    s.anger_acc = n.anger_acc;
-    d_win.set_ai_emotion_line( "情绪:" + ai_emotion_mood_word( s ),
-                               ai_emotion_color_for( n.mood ) );
+    // 侧栏合并为单行「心情:」：优先用该 NPC 已落盘的最新状态刷新（含衰减与 pending 省略号），
+    // 找不到 NPC 时按 notice 的结构化字段兜底（同一显示规则：情绪词 + 情绪色）。
+    std::string word;
+    nc_color col = c_light_gray;
+    npc *who = g != nullptr ? g->find_npc( n.npc_id ) : nullptr;
+    if( who != nullptr ) {
+        ai_emotion_dialogue_mood_display( who, word, col );
+    } else {
+        word = ai_emotion_mood_word_with_degree( n.mood, n.mood_intensity );
+        col = ai_emotion_color_for( n.mood );
+        const ai_emotion_ui_status us = ai_emotion_get_ui_status( n.npc_id );
+        if( us.active_count > 0 || us.queued_count > 0 ) {
+            word += "…";
+        }
+    }
+    d_win.set_expression_mood( word, col );
 }
 
 void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_npc_id,

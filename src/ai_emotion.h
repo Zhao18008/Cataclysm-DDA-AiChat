@@ -262,6 +262,32 @@ std::string ai_emotion_mood_word_with_degree( ai_emotion_mood m, int intensity )
 // 取衰减后状态的纯程度词（无数字无标签；calm 恒「平静」）
 std::string ai_emotion_mood_word( const ai_emotion_state &decayed );
 
+// ---- 第 1 层情绪投影进原版 morale（官方简中「心情」）----
+// 情绪 -> 原版 morale 加成映射：intensity 先 clamp 到 [0,100]，<30 轻 / 30~59 中 / >=60 强；
+// calm 或 intensity<=0 返回 0。正负号与数值见实现。
+int ai_emotion_morale_bonus( ai_emotion_mood m, int intensity );
+// 剩余情绪还能维持的小时数：与每小时衰减 15 强度对齐，向上取整 (intensity+14)/15，夹在 [1,7]。
+int ai_emotion_morale_duration_hours( int intensity );
+// 把衰减后的第 1 层情绪投影进 NPC 原版 morale 的两个投影槽（morale_feeling_good / morale_feeling_bad）：
+// 每次先 rem_morale 清旧投影再按当前情绪写入（decay_start=duration，避免与按小时衰减重复）。
+// 总开关关闭时清掉两个投影槽后返回；未来记录 / calm / 加成 0 也清完即返回。
+void ai_emotion_sync_npc_morale( npc &who, const ai_emotion_state &state, int now_turn );
+
+// 侧栏「心情:」行显示决策（纯函数，供 UI 与单测共用）：
+// enabled 且 status_ok 且非未来 -> 具体情绪词（ai_emotion_mood_word_with_degree）+ ai_emotion_color_for；
+// 否则回落 morale_word 档位词 + morale_word_color。pending（评估中）时词尾追加「…」不改色。
+// 前缀「心情:」由绘制层固定，本函数只返回词与色。
+struct ai_emotion_sidebar_mood {
+    std::string word;
+    nc_color color = c_light_gray;
+};
+ai_emotion_sidebar_mood ai_emotion_sidebar_mood_display( bool enabled, bool status_ok, bool is_future,
+        ai_emotion_mood mood, int intensity, int active_count, int queued_count,
+        int morale_level );
+// 运行时版本：读该 NPC 的 _emotion.txt 并按开关/未来记录/pending 决定「心情:」行词与色。
+// who == nullptr 时清空词（颜色保持默认灰）。
+void ai_emotion_dialogue_mood_display( const npc *who, std::string &word, nc_color &color );
+
 // 上层 UI 派发放置在 ai_emotion 以外的统一入口，避免纯逻辑层直接触碰 g->u 消息系统
 namespace ai_hooks
 {

@@ -19,6 +19,7 @@
 
 #include "activity_type.h"
 #include "ai_cfg.h"
+#include "ai_emotion.h"
 #include "ai_internal.h"
 #include "ai_proactive.h"
 #include "ai_util.h"
@@ -339,7 +340,15 @@ std::string stats_to_string( Character &c )
     // 原版身体士气（morale，官译「心情」）只给 NPC 侧显示：玩家侧不显示（玩家自己就是操作者）。
     // 第 1 层对话情绪（ai_emotion 的 mood）在下方注入块里叫「情绪」，两者不撞名；
     // 数值 + 语义档位：档位词取本项目自定义 morale_word（阈值见其定义）。
+    // 构建快照前先按当前衰减态重写投影槽，保证发给裁判/聊天模型的心情值是刷新过的当前值。
     if( !c.is_avatar() ) {
+        if( npc *npc_ref = dynamic_cast<npc *>( &c ) ) {
+            const int now_turn = to_turn<int>( calendar::turn );
+            const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( *npc_ref ) );
+            const ai_emotion_state st = lr.status == ai_emotion_load_status::ok ?
+                                        lr.state : ai_emotion_state{};
+            ai_emotion_sync_npc_morale( *npc_ref, st, now_turn );
+        }
         const int morale = c.get_morale_level();
         out += string_format( "；心情 %d（%s）", morale, morale_word( morale ) );
     }
