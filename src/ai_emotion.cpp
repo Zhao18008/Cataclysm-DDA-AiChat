@@ -256,16 +256,13 @@ long long floor_div_ll( long long a, long long b )
     return q;
 }
 
-// 累积槽结算：先吸收 raw_delta，满 ±100 出一个 step 并保留余数；槽内余数暂存限幅 [-300,300]
+// 累积槽结算：先吸收 raw_delta，按向零取整吐出 ±step（单次最多 ±3 步）并保留同号余数；
+// 槽内余数暂存限幅 [-300,300]。向零取整保证 -63.5 出 0 步余 -63.5（绝不符号反转）、-110 出 -1 步余 -10。
 int settle_acc( double &acc, double raw_delta )
 {
     const double sum = clamp_d( acc + raw_delta, -k_acc_sum_limit, k_acc_sum_limit );
-    int step = 0;
-    if( sum >= k_acc_settle ) {
-        step = 1;
-    } else if( sum <= -k_acc_settle ) {
-        step = -1;
-    }
+    int step = static_cast<int>( std::trunc( sum / k_acc_settle ) );
+    step = clamp_i( step, -3, 3 );
     acc = clamp_d( sum - step * k_acc_settle, -k_acc_store_limit, k_acc_store_limit );
     return step;
 }
@@ -342,17 +339,22 @@ double mood_tier_value( ai_emotion_mood_tier t )
     }
 }
 
+// 事件时刻：用原版时间轴换算（减 calendar::turn_zero 并取模），同日 HH:MM、跨日带第 N 日
+// （与 ai_context.cpp 的 ai_scene_time_label 同款）。turns_per_hour 仅为兼容旧签名保留。
 std::string anchor_time( int turn, int turns_per_hour )
 {
-    if( turns_per_hour <= 0 ) {
-        return "回合 " + std::to_string( turn );
+    ( void )turns_per_hour;
+    if( turn <= 0 ) {
+        return "未知时刻";
     }
-    const int minutes = static_cast<int>( std::llround(
-                            static_cast<double>( turn ) * 60.0 / turns_per_hour ) );
-    const int h = minutes / 60;
-    const int m = minutes % 60;
-    return ( h >= 0 ? std::to_string( h ) : "-" + std::to_string( -h ) ) + "时" +
-           ( m < 10 ? "0" : "" ) + std::to_string( m ) + "分";
+    const time_point tp = time_point::from_turn( turn );
+    const int ev_day = to_days<int>( tp - calendar::turn_zero );
+    const int cur_day = to_days<int>( calendar::turn - calendar::turn_zero );
+    if( ev_day == cur_day ) {
+        return string_format( "%02d:%02d", hour_of_day<int>( tp ), minute_of_hour<int>( tp ) );
+    }
+    return string_format( "第%d日 %02d:%02d", day_of_season<int>( tp ) + 1,
+                          hour_of_day<int>( tp ), minute_of_hour<int>( tp ) );
 }
 
 } // namespace
@@ -757,6 +759,18 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
     const double acc_value_before = state.value_acc;
     const double acc_fear_before = state.fear_acc;
     const double acc_anger_before = state.anger_acc;
+    // severe 清零挡刀正/负余量：正向夸奖余量不抵扣严重冒犯，前段消气余量不抵扣反复越界
+    if( judge.severe_offense ) {
+        if( state.trust_acc > 0.0 ) {
+            state.trust_acc = 0.0;
+        }
+        if( state.value_acc > 0.0 ) {
+            state.value_acc = 0.0;
+        }
+        if( state.anger_acc < 0.0 ) {
+            state.anger_acc = 0.0;
+        }
+    }
     // 第 2 层冒犯连击互斥更新（结果夹在 [0, 10]）
     if( judge.severe_offense ) {
         state.offense_streak = std::min( 10, state.offense_streak + 2 );
@@ -768,7 +782,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
                    judge.mood == ai_emotion_mood::annoyed ) ) ) {
         state.offense_streak = std::min( 10, state.offense_streak + 1 );
     } else if( judge.anger_tier == ai_emotion_opinion_tier::up_slight ) {
-        // anger_tier == up_slight 但心情不是 angry/annoyed 时保持连击不变
+        // anger_tier == up_slight 但情绪不是 angry/annoyed 时保持连击不变
     } else {
         state.offense_streak = std::max( 0, state.offense_streak - 1 );
     }
@@ -814,16 +828,24 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
     const double pos_weight = static_cast<double>( weight_pct ) / 100.0;
 
     // trust_acc / anger_acc 只经由 apply_dim 一处写入（含 severe/apology extra_delta 与余数释放）
-    // 仅对 trust/value 的正向 raw 乘关系吸收权重（负向全额吸收；severe 的 -40 走 extra 不被权重削弱）
+    // 仅对 trust/value 的正向 raw 乘关系吸收权重（负向全额吸收；severe 的冲击走 extra 不被权重削弱）
     const double effective_trust_base = d_trust > 0.0 ? d_trust * pos_weight : d_trust;
     const double effective_value_base = d_value > 0.0 ? d_value * pos_weight : d_value;
+    // severe 冲击不吃性格衰减也不吃轻夸奖折扣：extra_delta -300 保证 raw 稳定 <= -300 出 -3 步；
+    // severe 也不再叠加 25 怒火外溢（改用 265 直接推到 raw >= 300 出 +3 步）
+    const bool severe = judge.severe_offense;
+    const double severe_trust_base = severe ? std::min( d_trust, -50.0 ) : effective_trust_base;
+    const double severe_trust_mult = severe ? 1.0 : ( d_trust > 0.0 ? trust_mult : 1.0 );
+    const double severe_trust_extra = severe ? -300.0 : 0.0;
+    const double severe_value_base = severe ? std::min( d_value, -50.0 ) : effective_value_base;
+    const double severe_value_mult = severe ? 1.0 : ( d_value > 0.0 ? trust_mult : 1.0 );
+    const double severe_value_extra = severe ? -300.0 : 0.0;
     // trust/value 软夹放开到 100，并以 hard_max=100 硬顶：cur<100 正向均可入槽，满 100 不再入新正向
-    const int raw_step_trust = apply_dim( state.trust_acc, effective_trust_base,
-                                         d_trust > 0.0 ? trust_mult : 1.0,
-                                         judge.severe_offense ? -40.0 : 0.0, scale,
+    const int raw_step_trust = apply_dim( state.trust_acc, severe_trust_base,
+                                         severe_trust_mult, severe_trust_extra, scale,
                                          cur_op.trust, -15, 100, 100 );
-    const int raw_step_value = apply_dim( state.value_acc, effective_value_base,
-                                         d_value > 0.0 ? trust_mult : 1.0, 0.0, scale,
+    const int raw_step_value = apply_dim( state.value_acc, severe_value_base,
+                                         severe_value_mult, severe_value_extra, scale,
                                          cur_op.value, -15, 100, 100 );
     const int raw_step_fear = apply_dim( state.fear_acc, d_fear,
                                         d_fear > 0.0 ? fear_mult : 1.0, 0.0, scale,
@@ -831,80 +853,124 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
     // anger 软夹上界设为敌对阈值 eff_hostile（基于写入前 fear）：未敌对即可进槽，安全帽负责日常拦截
     const int eff_hostile = std::max( 3, 20 + cur_op.fear - p_agg );
     const int eff_safe_cap = std::max( 0, eff_hostile - 3 );
-    // 怒火外溢：severe +45 / apology -35 基础上，本轮 anger up 且（愤怒强烈 或 更新前愤怒 >=60）再 +25
-    double extra_anger = judge.severe_offense ? 45.0 : ( judge.sincere_apology ? -35.0 : 0.0 );
+    const int flip_line = std::max( 1, eff_safe_cap );
+    // 怒火外溢：severe 直接 35 + 265（不吃性格倍率，angry_tier 为 none 也按 35 计）；
+    // 非 severe 保持 apology -35 与「愤怒强烈 或 更新前愤怒 >=60」额外 +25
     const bool anger_up_tier = judge.anger_tier == ai_emotion_opinion_tier::up_slight ||
                                judge.anger_tier == ai_emotion_opinion_tier::up_clear;
-    if( anger_up_tier &&
-        ( ( judge.mood == ai_emotion_mood::angry &&
-            judge.mood_tier == ai_emotion_mood_tier::strong ) ||
-          ( mood_before == ai_emotion_mood::angry && intensity_before >= 60 ) ) ) {
+    double d_anger_eff = d_anger;
+    double extra_anger = judge.sincere_apology ? -35.0 : 0.0;
+    double anger_mult_eff = d_anger > 0.0 ? anger_mult : 1.0;
+    if( severe ) {
+        if( judge.anger_tier == ai_emotion_opinion_tier::none ) {
+            d_anger_eff = 35.0;
+        }
+        extra_anger = 265.0;
+        anger_mult_eff = 1.0;
+    } else if( anger_up_tier &&
+               ( ( judge.mood == ai_emotion_mood::angry &&
+                   judge.mood_tier == ai_emotion_mood_tier::strong ) ||
+                 ( mood_before == ai_emotion_mood::angry && intensity_before >= 60 ) ) ) {
         extra_anger += 25.0;
     }
-    const int raw_step_anger = apply_dim( state.anger_acc, d_anger,
-                                         d_anger > 0.0 ? anger_mult : 1.0, extra_anger, scale,
+    const int raw_step_anger = apply_dim( state.anger_acc, d_anger_eff,
+                                         anger_mult_eff, extra_anger, scale,
                                          cur_op.anger, -10, eff_hostile );
 
     const bool offense_push = judge.severe_offense ||
                               judge.anger_tier == ai_emotion_opinion_tier::up_slight ||
                               judge.anger_tier == ai_emotion_opinion_tier::up_clear;
-    const bool allow_final_buffer = ( streak_before >= 3 && offense_push &&
+    // 解锁条件：第 2~3 次 severe 翻脸（streak_before >= 2），道歉绝不解锁
+    const bool allow_final_buffer = ( streak_before >= 2 && offense_push &&
                                      judge.anger_tier != ai_emotion_opinion_tier::down_slight &&
                                      judge.anger_tier != ai_emotion_opinion_tier::down_clear &&
                                      !judge.sincere_apology );
 
-    // 统一日上限裁剪 + 回补未落地的 step（保证 daily_delta 与实际 delta 完全一致）
-    res.delta.trust = clamp_i( raw_step_trust, -4 - state.daily_delta_trust, 4 - state.daily_delta_trust );
-    refund_acc( state.trust_acc, raw_step_trust, res.delta.trust );
-    // trust/value 原生硬上限 100：满值多出的正结算量直接溢出丢弃、不回补 acc（防死槽误报趋势）
-    res.delta.trust = std::min( res.delta.trust, std::max( 0, 100 - cur_op.trust ) );
-    res.delta.value = clamp_i( raw_step_value, -4 - state.daily_delta_value, 4 - state.daily_delta_value );
-    refund_acc( state.value_acc, raw_step_value, res.delta.value );
-    res.delta.value = std::min( res.delta.value, std::max( 0, 100 - cur_op.value ) );
-    res.delta.fear = clamp_i( raw_step_fear, -3 - state.daily_delta_fear, 3 - state.daily_delta_fear );
-    refund_acc( state.fear_acc, raw_step_fear, res.delta.fear );
-    // 解锁路径豁免 anger +3 正日上限（负日上限 -2 保留），避免当日已 +3 后翻脸永久失效
-    const int anger_daily_hi = allow_final_buffer ? 1000 : ( 3 - state.daily_delta_anger );
-    res.delta.anger = clamp_i( raw_step_anger, -2 - state.daily_delta_anger, anger_daily_hi );
+    // 单轮分档区间 + 日窗口剩余额度 + 原生 100 硬顶的统一裁剪（每维只调用一次 refund_acc）。
+    // 日窗口只按该步方向扣减剩余额度：额度用尽时夹成 0，绝不把正增量反成负值（反之亦然）。
+    const auto clip_step = []( int raw_step, int cur_val, int turn_lo, int turn_hi,
+                               int day_lo, int day_hi, int daily_used, bool no_pos_overflow ) {
+        if( raw_step == 0 ) {
+            return 0;
+        }
+        int v = clamp_i( raw_step, turn_lo, turn_hi );
+        if( v > 0 ) {
+            v = std::min( v, std::max( 0, day_hi - daily_used ) );
+        } else if( v < 0 ) {
+            v = std::max( v, std::min( 0, day_lo - daily_used ) );
+        }
+        if( no_pos_overflow && cur_val >= 100 && v > 0 ) {
+            return 0;
+        }
+        return v;
+    };
+    const int trust_turn_lo = severe ? -4 : ( judge.trust_tier == ai_emotion_opinion_tier::down_clear ? -2 : -1 );
+    const int trust_turn_hi = ( judge.sincere_care && judge.trust_tier == ai_emotion_opinion_tier::up_clear ) ? 2 : 1;
+    const int value_turn_lo = severe ? -3 : ( judge.value_tier == ai_emotion_opinion_tier::down_clear ? -2 : -1 );
+    const int value_turn_hi = ( judge.sincere_care && judge.value_tier == ai_emotion_opinion_tier::up_clear ) ? 2 : 1;
+    const int fear_turn_lo = judge.fear_tier == ai_emotion_opinion_tier::down_clear ? -2 : -1;
+    const int fear_turn_hi = judge.fear_tier == ai_emotion_opinion_tier::up_clear ? 2 : 1;
+    const int anger_turn_lo = judge.anger_tier == ai_emotion_opinion_tier::down_clear ? -2 : -1;
+    // 未解锁正向单轮：up_clear 或 severe 冲击给 +2，其余 +1（再受安全帽房间裁剪）；解锁后 +4
+    const int anger_turn_hi = allow_final_buffer ? 4 :
+                              ( judge.anger_tier == ai_emotion_opinion_tier::up_clear || severe ? 2 : 1 );
+
+    res.delta.trust = clip_step( raw_step_trust, cur_op.trust, trust_turn_lo, trust_turn_hi,
+                                 -4, 2, state.daily_delta_trust, true );
+    res.delta.value = clip_step( raw_step_value, cur_op.value, value_turn_lo, value_turn_hi,
+                                 -4, 2, state.daily_delta_value, true );
+    res.delta.fear = clip_step( raw_step_fear, cur_op.fear, fear_turn_lo, fear_turn_hi,
+                                -3, 2, state.daily_delta_fear, false );
+    // 解锁路径豁免 anger 正日上限（负日下限 -2 保留），避免当日已到正上限后翻脸永久失效
+    res.delta.anger = clip_step( raw_step_anger, cur_op.anger, anger_turn_lo, anger_turn_hi,
+                                 -2, allow_final_buffer ? 1000 : 2, state.daily_delta_anger, false );
 
     // 本轮安全帽：eff_hostile 用写入前 fear 计算（降 fear 不收紧阈值更不引爆，涨 fear 时亦保持与软夹一致）
     res.hostile_lvl = eff_hostile;
     res.safe_cap = eff_safe_cap;
 
     if( !allow_final_buffer ) {
-        int adjusted_anger = res.delta.anger;
         if( res.delta.anger > 0 ) {
             const int room = cur_op.anger >= eff_safe_cap ? 0 : eff_safe_cap - cur_op.anger;
-            adjusted_anger = std::min( res.delta.anger, room );
+            const int adjusted_anger = std::min( res.delta.anger, room );
             if( adjusted_anger < res.delta.anger ) {
                 res.hit_safe_cap = true;
             }
+            res.delta.anger = adjusted_anger;
         }
         if( cur_op.anger >= eff_safe_cap && judge.severe_offense ) {
             res.hit_safe_cap = true;
         }
-        if( res.hit_safe_cap ) {
-            res.near_hostile_warning = true;
-            res.warning_level = std::max( res.warning_level, 1 );
-        }
-        res.delta.anger = adjusted_anger;
     }
+    // 每维只调用一次 refund_acc：被单轮/日窗口/安全帽裁掉的差额回补槽内（满 100 硬顶的正溢出除外）
+    refund_acc( state.trust_acc, raw_step_trust, res.delta.trust );
+    refund_acc( state.value_acc, raw_step_value, res.delta.value );
+    refund_acc( state.fear_acc, raw_step_fear, res.delta.fear );
     refund_acc( state.anger_acc, raw_step_anger, res.delta.anger );
 
-    res.delta.trust = clamp_i( res.delta.trust, -1, 1 );
-    res.delta.value = clamp_i( res.delta.value, -1, 1 );
-    res.delta.fear = clamp_i( res.delta.fear, -1, 1 );
-
+    // daily_delta_* 存档字段范围不变（trust/value [-4,4]、fear [-3,3]、anger [-2,3]），
+    // 与当轮 delta 的日窗口约束一致；解锁超额的正 anger 在记录里停在 3
     state.daily_delta_trust = clamp_i( state.daily_delta_trust + res.delta.trust, -4, 4 );
     state.daily_delta_value = clamp_i( state.daily_delta_value + res.delta.value, -4, 4 );
     state.daily_delta_fear = clamp_i( state.daily_delta_fear + res.delta.fear, -3, 3 );
     state.daily_delta_anger = clamp_i( state.daily_delta_anger + res.delta.anger, -2, 3 );
 
     const int final_anger = cur_op.anger + res.delta.anger;
-    res.should_make_angry = allow_final_buffer && res.delta.anger > 0 && final_anger >= eff_hostile;
-    if( res.should_make_angry || ( final_anger >= eff_hostile - 1 && allow_final_buffer ) ) {
+    res.should_make_angry = allow_final_buffer && res.delta.anger > 0 && final_anger >= flip_line;
+    // 预警档位：2 级（忍耐极限）当本轮翻脸，或未翻脸且解锁后到 flip_line-1，或未解锁已在 flip_line-1 且还在涨；
+    // 1 级（竭力压火）当 hit_safe_cap，或仍在涨且已到 flip_line-2 附近（解锁/未解锁同判）
+    if( res.should_make_angry ) {
         res.near_hostile_warning = true;
         res.warning_level = 2;
+    } else if( allow_final_buffer && final_anger >= flip_line - 1 ) {
+        res.near_hostile_warning = true;
+        res.warning_level = 2;
+    } else if( !allow_final_buffer && cur_op.anger >= flip_line - 1 && res.delta.anger > 0 ) {
+        res.near_hostile_warning = true;
+        res.warning_level = 2;
+    } else if( res.hit_safe_cap || ( final_anger >= flip_line - 2 && res.delta.anger > 0 ) ) {
+        res.near_hostile_warning = true;
+        res.warning_level = std::max( res.warning_level, 1 );
     }
     if( res.near_hostile_warning ) {
         state.last_warn_turn = now_turn;
@@ -916,7 +982,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
         state.last_offense_turn = now_turn;
     }
 
-    // 第 1 层即时心情：灵敏基准（35/55/75）+ 同向延续加成 + 负面情绪惯性防洗白
+    // 第 1 层即时情绪：灵敏基准（35/55/75）+ 同向延续加成 + 负面情绪惯性防洗白
     const bool mood_changed = judge.mood != state.mood;
     const auto mood_tier_base = []( ai_emotion_mood_tier t ) -> double {
         switch( t ) {
@@ -945,7 +1011,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
     const bool soothe = judge.sincere_apology ||
                         judge.anger_tier == ai_emotion_opinion_tier::down_slight ||
                         judge.anger_tier == ai_emotion_opinion_tier::down_clear;
-    // 原负面心情强度 >=40 且无安抚消气信号、本轮被洗成 calm 或中性/正面：保留原心情衰减 -20（下限 20）
+    // 原负面情绪强度 >=40 且无安抚消气信号、本轮被洗成 calm 或中性/正面：保留原情绪衰减 -20（下限 20）
     const bool inertia_keep = neg_before && intensity_before >= 40 && !soothe &&
                               judge_neutral_or_pos;
     const bool neg_apology_before = state.mood == ai_emotion_mood::angry ||
@@ -953,7 +1019,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
                                     state.mood == ai_emotion_mood::sad ||
                                     state.mood == ai_emotion_mood::afraid;
     if( judge.sincere_apology ) {
-        // 真诚道歉是纯降温：最优先作用于原负面心情，不吃同向加成、不被裁判改成其他心情
+        // 真诚道歉是纯降温：最优先作用于原负面情绪，不吃同向加成、不被裁判改成其他情绪
         if( neg_apology_before && intensity_before > 0 ) {
             const int cool_extra = judge.anger_tier == ai_emotion_opinion_tier::down_clear ? 15 :
                                    ( judge.anger_tier == ai_emotion_opinion_tier::down_slight ? 10 : 0 );
@@ -971,7 +1037,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
                 }
             }
         } else {
-            // 原心情非负面或强度为 0：保持原心情与强度；裁判给 warm 且非 none 时温和转 warm
+            // 原情绪非负面或强度为 0：保持原情绪与强度；裁判给 warm 且非 none 时温和转 warm
             if( judge.mood == ai_emotion_mood::warm && judge.mood_tier != ai_emotion_mood_tier::none ) {
                 state.mood = ai_emotion_mood::warm;
                 state.mood_intensity = std::max( state.mood_intensity,
@@ -983,7 +1049,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
         }
     } else if( inertia_keep ) {
         state.mood_intensity = std::max( 20, state.mood_intensity - 20 );
-        // 惯性保留原心情时 mood 与 mood_reason 均不改写
+        // 惯性保留原情绪时 mood 与 mood_reason 均不改写
     } else if( judge.mood == ai_emotion_mood::calm ) {
         state.mood = ai_emotion_mood::calm;
         state.mood_intensity = 0;
@@ -1019,11 +1085,6 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
 
     const bool has_native = res.delta.trust != 0 || res.delta.value != 0 ||
                             res.delta.fear != 0 || res.delta.anger != 0;
-    const bool has_acc_sig =
-        std::abs( state.trust_acc - acc_trust_before ) >= 15.0 - 1e-6 ||
-        std::abs( state.value_acc - acc_value_before ) >= 15.0 - 1e-6 ||
-        std::abs( state.fear_acc - acc_fear_before ) >= 15.0 - 1e-6 ||
-        std::abs( state.anger_acc - acc_anger_before ) >= 15.0 - 1e-6;
     const bool has_acc = std::abs( state.trust_acc - acc_trust_before ) > 1e-6 ||
                          std::abs( state.value_acc - acc_value_before ) > 1e-6 ||
                          std::abs( state.fear_acc - acc_fear_before ) > 1e-6 ||
@@ -1060,29 +1121,8 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
         add_nat_part( "愤怒", res.delta.anger, "上升", "消减" );
         parts += "，情绪";
         parts += ai_emotion_mood_cn( state.mood );
-    } else if( has_acc_sig ) {
-        const auto slot_delta = [&]( double after, double before ) { return after - before; };
-        if( slot_delta( state.anger_acc, acc_anger_before ) >= 15.0 ) {
-            add_part( "愤怒在积攒" );
-        } else if( slot_delta( state.anger_acc, acc_anger_before ) <= -15.0 ) {
-            add_part( "愤怒有所平息" );
-        }
-        const double trust_shift = slot_delta( state.trust_acc, acc_trust_before );
-        const double value_shift = slot_delta( state.value_acc, acc_value_before );
-        if( trust_shift <= -15.0 || value_shift <= -15.0 ) {
-            add_part( "关系受了些影响" );
-        } else if( trust_shift >= 15.0 || value_shift >= 15.0 ) {
-            add_part( "心里更亲近了些" );
-        }
-        if( slot_delta( state.fear_acc, acc_fear_before ) >= 15.0 ) {
-            add_part( "对你多了几分畏惧" );
-        } else if( slot_delta( state.fear_acc, acc_fear_before ) <= -15.0 ) {
-            add_part( "放松了些警惕" );
-        }
-        if( parts.empty() ) {
-            parts = std::string( "情绪" ) + ai_emotion_mood_cn( state.mood );
-        }
     } else if( judge.mood_tier != ai_emotion_mood_tier::none || mood_changed ) {
+        // 防误导：不再按累积槽余数增减拼「愤怒在积攒/有所平息」等趋势词，只写真实情绪与强度
         parts = std::string( "情绪" ) + ai_emotion_mood_cn( state.mood );
         if( judge.mood_tier != ai_emotion_mood_tier::none ) {
             parts += "（" + std::string( ai_emotion_mood_tier_cn( judge.mood_tier ) ) + "）";
@@ -1163,7 +1203,7 @@ std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
     }
 
     if( proactive ) {
-        std::string out = "你此刻心情" + mood_desc;
+        std::string out = "你此刻情绪" + mood_desc;
         if( !decayed.mood_reason.empty() ) {
             out += "（" + em_clip( decayed.mood_reason, k_reason_max_chars ) + "）";
         }
@@ -1171,16 +1211,16 @@ std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
         if( !patience.empty() ) {
             out += "；" + patience;
         }
-        out += "，按此刻心情回应\n";
+        out += "，按此刻情绪回应\n";
         return out;
     }
 
-    std::string out = "# 此刻心情与关系状态\n";
+    std::string out = "# 此刻情绪与关系状态\n";
     out += "- 长期关系底子：" + ai_affection_label( ai_calc_affection( cur_op ) ) +
            "（稳定的关系基础，不因一时情绪轻易改变）\n";
-    out += "- 此刻即时心情：" + mood_desc + "\n";
+    out += "- 此刻即时情绪：" + mood_desc + "\n";
     if( !decayed.mood_reason.empty() ) {
-        out += "- 心情来由：" + em_clip( decayed.mood_reason, k_reason_max_chars ) + "\n";
+        out += "- 情绪来由：" + em_clip( decayed.mood_reason, k_reason_max_chars ) + "\n";
     }
     if( notable_acc ) {
         out += "- 关系趋势：" + rel_desc + "\n";
@@ -1188,7 +1228,7 @@ std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
     if( !patience.empty() ) {
         out += "- 忍耐状态：" + patience + "\n";
     }
-    out += "- 演绎要求：本轮语气、亲疏分寸与身体边界优先按此刻即时心情与忍耐状态表现，此条优先于其他设定中按身体士气档位词（如感觉很棒、感到不悦等）推定的情绪联动。长期关系好只代表彼此熟悉、事后更容易和好，不代表此刻可以无视对方当下的抗拒与心情；若此刻心情为生气、烦躁或害怕，应真实表现抗拒与不满，但表现方式贴合你自己的性格与说话习惯（例如克制内敛的人更可能沉默疏远、语气冷淡，直率急躁的人更可能直接呛声或发火），不必套用统一反应，也不必把一时心情直接等同于彻底否定长期感情。\n";
+    out += "- 演绎要求：本轮语气、亲疏分寸与身体边界优先按此刻即时情绪与忍耐状态表现，此条优先于其他设定中按上方身体「心情」档位词（如感觉很棒、感到不悦等）推定的情绪联动。长期关系好只代表彼此熟悉、事后更容易和好，不代表此刻可以无视对方当下的抗拒与情绪；若此刻情绪为生气、烦躁或害怕，应真实表现抗拒与不满，但表现方式贴合你自己的性格与说话习惯（例如克制内敛的人更可能沉默疏远、语气冷淡，直率急躁的人更可能直接呛声或发火），不必套用统一反应，也不必把一时情绪直接等同于彻底否定长期感情。\n";
     return out;
 }
 
@@ -1202,6 +1242,10 @@ ai_emotion_state ai_emotion_parse_text( const std::string &text )
     bool has_last_offense = false;
     ai_emotion_event ev;
     const auto flush_event = [&]() {
+        // 旧脏 header 自动清洗：有回合号的事件按原版时间轴重算时刻（修复历史「8778时25分」）
+        if( ev.turn > 0 ) {
+            ev.header = anchor_time( ev.turn, turns_per_hour_hint() );
+        }
         if( ev.turn > 0 || !ev.header.empty() || !ev.summary.empty() ) {
             st.recent_events.push_back( std::move( ev ) );
         }
@@ -2066,7 +2110,7 @@ void ai_emotion_build_judge_prompts( const std::string &npc_name,
         "- 保守判定：日常寒暄、普通问答、闲聊和轻微调侃，四维大多取 none 或 slight，mood 多为 calm、happy、warm 等。\n"
         "- 愤怒与冒犯程度相称：冒犯既包括攻击性言语，也包括违背 NPC 意愿的肢体与隐私越界。玩家的话里括号或动作描述（如摸、抱、靠近等动作）应视为真实发生的行为而非口头说说。\n"
         "- 重视 NPC 回应佐证：NPC 回复中若明确抗拒、推开、警告、拔剑或要求道歉，是判断行为越界与愤怒程度的重要依据；若上一轮 NPC 已明确拒绝或警告、本轮玩家仍继续同类行为，应判 severe_offense=true 且 anger_tier 给 up_clear。\n"
-        "- 关系层比心情层保守：日常嘴甜、外貌夸奖、调情、重复同一类恭维主要改变 mood（心情），trust/value 多给 none、少数给 up_slight，且 sincere_care 给 false；只有真诚关心、尊重对方明确表达的拒绝与边界、守信付出时才给 trust/value up 并令 sincere_care=true。\n"
+        "- 关系层比情绪层保守：日常嘴甜、外貌夸奖、调情、重复同一类恭维主要改变 mood（情绪），trust/value 多给 none、少数给 up_slight，且 sincere_care 给 false；只有真诚关心、尊重对方明确表达的拒绝与边界、守信付出时才给 trust/value up 并令 sincere_care=true。\n"
         "- 恐惧加深只在玩家威胁恐吓或展示压倒性恶意时考虑；对方示弱求助、温柔安慰时 fear 可取 down（放松安心）。\n"
         "- 结合人设与身份判断分寸：不同性格、职业背景与气质的角色对夸奖、调情、玩笑与亲近动作的接受度不同；人设中明确写出的雷区、底线与喜好优先作为判断依据，不要用千篇一律的标准套用所有角色。\n"
         "- 结合同行关系理解玩笑与冒犯：正在同行跟随或身为盟友的角色，其日常互怼、玩笑与陌生人冒犯的含义可能不同，可结合上下文判断；但触及人设明确底线，或在对方已明确拒绝/警告后仍继续越界时，冒犯与愤怒判定尺度不放松。\n"
@@ -2608,7 +2652,7 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
             // 侧栏缓存文本刷新
             if( in_window ) {
                 ai_emotion_refresh_sidebar_text( *d_win, n );
-                // 正文只在预警/翻脸时写原版旁白风短句；普通心情与数值变化交给台词、表情与侧栏
+                // 正文只在预警/翻脸时写原版旁白风短句；普通情绪与数值变化交给台词、表情与侧栏
                 if( n.triggered_hostile ) {
                     d_win->add_to_history(
                         string_format( _( "%s已经无法再忍受你，不愿再跟你继续交谈了。" ),

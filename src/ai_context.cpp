@@ -336,11 +336,12 @@ std::string stats_to_string( Character &c )
     out += string_format( "- 生命 %d/%d；疼痛 %d（%s）",
                           c.get_hp(), c.get_hp_max(), c.get_perceived_pain(),
                           pain_desc.c_str() );
-    // 情绪只给 NPC 侧：玩家侧不显示（玩家自己就是操作者，情绪对他没有信息量）。
+    // 原版身体士气（morale，官译「心情」）只给 NPC 侧显示：玩家侧不显示（玩家自己就是操作者）。
+    // 第 1 层对话情绪（ai_emotion 的 mood）在下方注入块里叫「情绪」，两者不撞名；
     // 数值 + 语义档位：档位词取本项目自定义 morale_word（阈值见其定义）。
     if( !c.is_avatar() ) {
         const int morale = c.get_morale_level();
-        out += string_format( "；情绪 %d（%s）", morale, morale_word( morale ) );
+        out += string_format( "；心情 %d（%s）", morale, morale_word( morale ) );
     }
     out += "\n";
     // display:: 的饥饿/口渴/疲劳在"正常"状态返回空串，补成"正常"避免 AI 误读为缺数据
