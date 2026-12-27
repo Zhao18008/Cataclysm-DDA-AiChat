@@ -41,6 +41,10 @@ class player_morale
         void clear();
         /** Returns overall morale level */
         int get_level() const;
+        /** 只读：跳过匹配 type 的士气点后求整体等级（不写 level 缓存） */
+        int get_level_excluding( const morale_type &type ) const;
+        /** 只读：求使整体等级最接近「排除 type 的外部等级 + target_delta」的 type 点基础 bonus */
+        int calc_projection_bonus_for_delta( const morale_type &type, int target_delta ) const;
         /** Ticks down morale counters and removes them */
         void decay( const time_duration &ticks = 1_turns );
         /** Displays morale screen */

@@ -1280,6 +1280,8 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         cfg.stream = true;
         cfg.stream_include_usage = true;
         cfg.max_tokens = -1;   // 默认不传 max_tokens，避免思考模型饿死正文
+        // 本轮回复序号：在发起流式请求前递增，保证上一轮裁判晚回时能判为过期
+        const int turn_seq = ai_emotion_begin_reply_turn( who->getID() );
         network::RequestId req_id =
             network::start_pollinations_request( system_prompt, hist_inject, user_prompt, cfg );
 
@@ -1287,6 +1289,9 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
         std::string expression_label;   // 本轮最终落点表情（尾行优先，供切图/角标；不进正文/历史/记忆）
         std::string head_expression_label;   // 首行表情标签（仅调试日志用）
         std::string tail_expression_label;   // 尾行表情标签（仅调试日志用；空表示模型未输出尾行标签）
+        // 本轮原始回复里是否确实解析出了 [[表情:...]] 标签（本轮局部变量，逐轮重置；
+        // 最终入队给情绪裁判的 tag_slot 只认本轮输出，绝不拿屏幕残留/上一轮槽顶替）
+        bool turn_tag_emitted = false;
         std::string usage_plain;   // 无色版本进日志；上色版本只在送进对话窗口时替换
         int t_prompt = 0;
         int t_completion = 0;
@@ -1346,6 +1351,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
                 if( tail_expression_label.empty() ) {
                     tail_expression_label = result.tail_expression_name;
                 }
+                turn_tag_emitted = !head_expression_label.empty() || !tail_expression_label.empty();
                 // 收尾表情优先作为最终落点情绪（供日志与角标显示）；切图以它为准
                 if( !tail_expression_label.empty() ) {
                     expression_label = tail_expression_label;
@@ -1373,6 +1379,7 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
                 if( !tail_expression_label.empty() ) {
                     expression_label = tail_expression_label;
                 }
+                turn_tag_emitted = !head_expression_label.empty() || !tail_expression_label.empty();
                 if( !expression_label.empty() ) {
                     ai_apply_expression_image( d_win, portrait_key, expression_label,
                                                last_applied_slot, who );
@@ -1593,9 +1600,25 @@ void do_free_chat( dialogue &d, dialogue_window &d_win )
             // 回复正式写入历史后才记录本轮落点表情：取消/HTTP 失败/空回复均在上面分支 return/continue/回滚，
             // 不污染表情历史；模型未给有效标签时 ai_record_expression_choice 内部按槽号校验忽略
             ai_record_expression_choice( *who, expression_label, "对话：" + player_input );
+            // 本轮最终有效标签（模式 1 才取）：按最终尾行标签反查真实槽号并校验槽在表情包中。
+            // 硬判据：本轮原始回复里确实解析出了 [[表情:...]] 标签才认；本轮无标签保持 -1，
+            // 让情绪裁判走「无标签 → 心情接管兜底」，绝不用屏幕残留或上一轮槽顶替。
+            int final_tag_slot = -1;
+            std::string final_tag_label;
+            if( turn_tag_emitted && !expression_label.empty() &&
+                ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE ) == 1 ) {
+                const int cand = find_character_expression_slot_by_label( portrait_key, expression_label );
+                const std::vector<int> slot_list = get_character_expression_slots( portrait_key );
+                if( cand >= 0 &&
+                    std::find( slot_list.begin(), slot_list.end(), cand ) != slot_list.end() ) {
+                    final_tag_slot = cand;
+                    final_tag_label = get_character_expression_label( portrait_key, cand );
+                }
+            }
             // 仅在有效回复成功落盘并记录表情后触发后台情绪评估入队；
             // 空回复、取消、HTTP 失败分支均不走到这里，绝不污染队列
-            ai_emotion_enqueue( *who, player_input, hist_reply );
+            ai_emotion_enqueue( *who, player_input, hist_reply, turn_seq,
+                                final_tag_slot, final_tag_label );
         } else {
             // 空回复不写入历史，快照基线一并回滚
             restore_scene_baseline();

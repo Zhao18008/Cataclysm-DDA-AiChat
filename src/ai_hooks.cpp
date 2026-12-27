@@ -78,6 +78,8 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
     if( who != nullptr && ai_cfg::get_bool( ai_cfg::OPT_SHOW_SPECIAL_NPC_IMAGE ) ) {
         std::string character_name = who->get_name();
         const int npc_id = who->getID().get_value();
+        // 开场先清掉该 NPC 上一场的立绘显示记录，避免跨场残留
+        ai_clear_portrait_display( npc_id );
 
         if( !who->ai.portrait_id.empty() ) {
             std::string portrait_key = who->ai.portrait_id;
@@ -86,33 +88,68 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
         if( image == nullptr ) {
             image = get_character_picture( character_name );
         }
-        // ===== 多表情立绘：手动锁定 > 士气档位 > 状态规则 > manifest 默认槽 > 单图兜底 =====
+        // ===== 多表情立绘：手动锁定 > 心情映射 > 士气档位 > 状态规则 > manifest 默认槽 > 单图兜底 =====
         // 仅当选项开启且角色目录下有表情包时生效；否则走原有 AI 动态立绘路径。
         if( image == nullptr && ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) ) {
             const std::string portrait_key = who->ai.portrait_id.empty()
                                              ? character_name : who->ai.portrait_id;
-            if( !get_character_expression_slots( portrait_key ).empty() ) {
+            const std::vector<int> slot_list = get_character_expression_slots( portrait_key );
+            if( !slot_list.empty() ) {
                 const expression_manifest manifest = load_expression_manifest( portrait_key );
                 int slot = -1;
-                // 1. 玩家锁定槽（模板/存档预设；按 C 临时切换不写这里）
-                if( who->ai.portrait_slot >= 0 ) {
+                std::string portrait_source = "士气";
+                // 1. 玩家锁定槽（模板/存档预设；按 C 临时切换不写这里）：必须落在真实存在的槽里才生效
+                if( who->ai.portrait_slot >= 0 &&
+                    std::find( slot_list.begin(), slot_list.end(), who->ai.portrait_slot ) != slot_list.end() ) {
                     slot = who->ai.portrait_slot;
+                    portrait_source = "手动";
                 }
-                // 2. 士气档位：按 morale_word 档位匹配文件名末尾情绪词，同档随机
+                // 2. 心情映射：确定性选槽（非随机），标 [心情]
+                // 开关开启即生效，不要求有情绪文件；无情绪记录或情绪开关关时按 calm + 外部真实士气档位选图
+                // （与侧栏 morale_word 完全一致，不再退回含随机的旧士气匹配）
+                if( slot < 0 && ai_cfg::get_bool( ai_cfg::OPT_AI_MOOD_AUTO_PORTRAIT ) ) {
+                    static const morale_type morale_ai_emotion( "morale_ai_emotion" );
+                    const bool em_enabled = ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED );
+                    const int now_turn = to_turn<int>( calendar::turn );
+                    const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( *who ) );
+                    const bool em_ok = em_enabled && lr.status == ai_emotion_load_status::ok;
+                    if( em_ok ) {
+                        ai_emotion_sync_npc_morale( *who, lr.state, now_turn );
+                    }
+                    ai_emotion_mood mood = ai_emotion_mood::calm;
+                    int intensity = 0;
+                    if( em_ok && !ai_emotion_is_from_future( lr.state, now_turn ) ) {
+                        const ai_emotion_state pv = ai_emotion_preview_state(
+                                                        lr.state, now_turn, std::max( 1, to_turns<int>( 1_hours ) ) );
+                        mood = pv.mood;
+                        intensity = pv.mood_intensity;
+                    }
+                    const std::vector<expression_slot_info> infos =
+                        collect_expression_slot_infos( portrait_key, manifest );
+                    slot = ai_pick_mood_portrait_slot(
+                               infos, mood, intensity,
+                               who->get_morale_level_excluding( morale_ai_emotion ),
+                               who->get_morale_level(), manifest.default_slot );
+                    if( slot >= 0 ) {
+                        portrait_source = "心情";
+                    }
+                }
+                // 3. 士气档位：按 morale_word 档位匹配文件名末尾情绪词，同档随机
                 if( slot < 0 ) {
                     slot = match_expression_morale( portrait_key, *who );
                 }
-                // 3. NPC 状态规则（数据驱动，读 manifest 的 when 条件）
+                // 4. NPC 状态规则（数据驱动，读 manifest 的 when 条件）
                 if( slot < 0 ) {
                     slot = match_expression_rule( manifest, *who );
                 }
-                // 4. manifest 默认槽；未指定则由加载层用 1 号/最小编号兜底
+                // 5. manifest 默认槽；未指定则由加载层用 1 号/最小编号兜底
                 if( slot < 0 ) {
                     slot = manifest.default_slot;
                 }
                 image = get_character_expression( portrait_key, slot );
                 if( image != nullptr ) {
                     expression_label = get_character_expression_label( portrait_key, slot );
+                    ai_note_portrait_display( npc_id, slot, expression_label, portrait_source );
                 }
             }
         }
@@ -193,11 +230,16 @@ std::unique_ptr<ai_portrait_session> setup_talk_portrait( npc *who, dialogue_win
 
     auto session = std::make_unique<ai_portrait_session>();
     session->set_base_image( d_win, image );
-    // 开场角标：玩家锁定槽标 [手动]，否则按士气档位标 [士气]
+    // 开场角标：按选图时记录的来源标 [手动] / [心情]，无记录或其余来源标 [士气]
     {
-        const bool manual = who != nullptr && who->ai.portrait_slot >= 0;
-        d_win.set_expression_label(
-            format_expression_badge( expression_label, manual ? "手动" : "士气" ) );
+        int disp_slot = -1;
+        std::string disp_label;
+        std::string disp_source;
+        const bool has_note = who != nullptr &&
+                              ai_get_portrait_display( who->getID().get_value(), disp_slot, disp_label, disp_source );
+        const std::string badge_source =
+            ( has_note && ( disp_source == "心情" || disp_source == "手动" ) ) ? disp_source : "士气";
+        d_win.set_expression_label( format_expression_badge( expression_label, badge_source ) );
     }
     // 士气下沉至侧栏（与「关系:」同风格）：解除 !expression_label.empty() 绑定，
     // 无表情包的 NPC 也统一展示士气；who 为空则由 helper 清空。
@@ -663,14 +705,29 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                         const std::vector<int> slots = get_character_expression_slots( portrait_key );
                         if( !slots.empty() ) {
                             static std::map<std::string, int> display_slot; // 角色名 → 当前槽，缺席 = 未切换过
-                            const auto rec = display_slot.find( portrait_key );
+                            // 真实屏幕显示记录优先（心情接管/AI 标签切图后旧 map 已失真）
+                            int cur_slot = -1;
+                            std::string cur_label;
+                            std::string cur_source;
+                            const bool has_disp = ai_get_portrait_display(
+                                                      portrait_npc->getID().get_value(), cur_slot, cur_label, cur_source );
+                            int base_slot = -1;
+                            if( has_disp && cur_slot >= 0 &&
+                                std::find( slots.begin(), slots.end(), cur_slot ) != slots.end() ) {
+                                base_slot = cur_slot;
+                            } else {
+                                const auto rec = display_slot.find( portrait_key );
+                                if( rec != display_slot.end() ) {
+                                    base_slot = rec->second;
+                                }
+                            }
                             size_t next;
-                            if( rec == display_slot.end() ) {
+                            if( base_slot < 0 ) {
                                 // 首次切换：从默认槽（1 号或最小编号）开始
                                 const int default_slot = std::binary_search( slots.begin(), slots.end(), 1 ) ? 1 : slots.front();
                                 next = static_cast<size_t>( std::find( slots.begin(), slots.end(), default_slot ) - slots.begin() );
                             } else {
-                                const auto it = std::find( slots.begin(), slots.end(), rec->second );
+                                const auto it = std::find( slots.begin(), slots.end(), base_slot );
                                 next = ( it == slots.end() ) ? 0 :
                                        ( static_cast<size_t>( it - slots.begin() ) + 1 ) % slots.size();
                             }
@@ -679,9 +736,12 @@ bool handle_dialogue_action( const std::string &action, dialogue &d, dialogue_wi
                             SDL_Texture *tex = get_character_expression( portrait_key, cur );
                             if( tex != nullptr ) {
                                 ai_portrait_set_temporary_image( d_win, tex );
+                                const std::string cur_label =
+                                    get_character_expression_label( portrait_key, cur );
                                 d_win.set_expression_label( format_expression_badge(
-                                            get_character_expression_label( portrait_key, cur ),
-                                            "手动" ) );
+                                            cur_label, "手动" ) );
+                                ai_note_portrait_display( portrait_npc->getID().get_value(), cur,
+                                                          cur_label, "手动" );
                                 update_dialogue_expression_mood( d_win, portrait_npc );
                             }
                         }
@@ -728,6 +788,55 @@ void update_dialogue_affection( npc &who, dialogue_window &d_win )
     ai_emotion_refresh_sidebar( who, d_win );
     // 好感派生分与档位口径统一收口在 ai_emotion.cpp，与 prompt 注入保持一致
     d_win.set_affection_score( ai_calc_affection( who.op_of_u ) );
+#if defined( TILES )
+    // 普通对话菜单刷新立绘：驱动模式 0 总是同步到心情映射目标槽；
+    // 模式 1 只在不覆盖正在演出的本轮 AI 标签（cur_source != "AI"）时同步。
+    // 手动预设锁槽（portrait_slot >= 0）最高优先，不覆盖。
+    if( ai_cfg::get_bool( ai_cfg::OPT_AI_MOOD_AUTO_PORTRAIT ) &&
+        ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) &&
+        ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) &&
+        who.ai.portrait_slot < 0 ) {
+        static const morale_type morale_ai_emotion( "morale_ai_emotion" );
+        const int now_turn = to_turn<int>( calendar::turn );
+        const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( who ) );
+        if( lr.status == ai_emotion_load_status::ok &&
+            !ai_emotion_is_from_future( lr.state, now_turn ) ) {
+            const std::string portrait_key = who.ai.portrait_id.empty()
+                                             ? who.get_name() : who.ai.portrait_id;
+            const expression_manifest manifest = load_expression_manifest( portrait_key );
+            const std::vector<expression_slot_info> infos =
+                collect_expression_slot_infos( portrait_key, manifest );
+            if( !infos.empty() ) {
+                const int npc_id = who.getID().get_value();
+                int cur_slot = -1;
+                std::string cur_label;
+                std::string cur_source;
+                ai_get_portrait_display( npc_id, cur_slot, cur_label, cur_source );
+                const int drive_mode = ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE );
+                const bool can_sync = drive_mode == 0 || cur_source != "AI";
+                if( can_sync ) {
+                    const ai_emotion_state pv = ai_emotion_preview_state(
+                                                    lr.state, now_turn, std::max( 1, to_turns<int>( 1_hours ) ) );
+                    const int target = ai_pick_mood_portrait_slot(
+                                           infos, pv.mood, pv.mood_intensity,
+                                           who.get_morale_level_excluding( morale_ai_emotion ),
+                                           who.get_morale_level(), manifest.default_slot );
+                    if( target >= 0 && ( target != cur_slot || cur_source != "心情" ) ) {
+                        if( SDL_Texture *tex = get_character_expression( portrait_key, target ) ) {
+                            if( ai_portrait_set_temporary_image( d_win, tex ) ) {
+                                const std::string label =
+                                    get_character_expression_label( portrait_key, target );
+                                d_win.set_expression_label(
+                                    format_expression_badge( label, "心情" ) );
+                                ai_note_portrait_display( npc_id, target, label, "心情" );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 }
 
 void on_dialogue_response_morale( npc &np, const talk_effect_t &eff, bool success,

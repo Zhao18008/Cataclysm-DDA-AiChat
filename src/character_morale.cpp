@@ -146,6 +146,16 @@ int Character::get_morale_level() const
     return morale->get_level();
 }
 
+int Character::get_morale_level_excluding( const morale_type &type ) const
+{
+    return morale->get_level_excluding( type );
+}
+
+int Character::calc_morale_bonus_for_delta( const morale_type &type, int target_delta ) const
+{
+    return morale->calc_projection_bonus_for_delta( type, target_delta );
+}
+
 void Character::add_morale( const morale_type &type, int bonus, int max_bonus,
                             const time_duration &duration, const time_duration &decay_start,
                             bool capped, const itype *item_type )
