@@ -10,11 +10,16 @@
 #include <string>
 #include <vector>
 
+#include "ai_cfg.h"
+#include "ai_context.h"
 #include "ai_emotion.h"
 #include "ai_internal.h"
+#include "ai_portrait.h"
 #include "calendar.h"
+#include "morale.h"
 #include "npc.h"
 #include "npc_opinion.h"
+#include "options_helpers.h"
 
 namespace
 {
@@ -1978,51 +1983,61 @@ TEST_CASE( "ai_emotion_terminology_emotion_vs_mood", "[ai_emotion]" )
 
 TEST_CASE( "ai_emotion_morale_projection_mapping", "[ai_emotion]" )
 {
-    // 情绪 -> 原版 morale 加成映射：九种情绪 × 三档强度
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::calm, 80 ) == 0 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 0 ) == 0 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 10 ) == 8 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 40 ) == 16 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 80 ) == 25 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::warm, 10 ) == 8 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::warm, 40 ) == 16 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::warm, 80 ) == 25 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::grateful, 10 ) == 10 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::grateful, 40 ) == 18 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::grateful, 80 ) == 28 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::shy, 10 ) == 5 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::shy, 40 ) == 10 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::shy, 80 ) == 16 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::sad, 10 ) == -8 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::sad, 40 ) == -16 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::sad, 80 ) == -25 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::annoyed, 10 ) == -8 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::annoyed, 40 ) == -16 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::annoyed, 80 ) == -25 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::afraid, 10 ) == -8 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::afraid, 40 ) == -16 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::afraid, 80 ) == -25 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 10 ) == -12 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 40 ) == -24 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 80 ) == -35 );
-    // 强度边界：<30 轻 / 30~59 中 / >=60 强；越界 clamp
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 29 ) == -12 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 30 ) == -24 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 59 ) == -24 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::angry, 60 ) == -35 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, -5 ) == 0 );
-    CHECK( ai_emotion_morale_bonus( ai_emotion_mood::happy, 200 ) == 25 );
+    // 情绪 -> 士气目标偏移插值表：calm 或 intensity<=0 恒 0
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::calm, 80 ) == Approx( 0.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 0 ) == Approx( 0.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, -5 ) == Approx( 0.0 ) );
+    // 锚点：35 / 55 / 75 / 100
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 35 ) == Approx( 12.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 55 ) == Approx( 20.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 75 ) == Approx( 28.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 100 ) == Approx( 34.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::warm, 35 ) == Approx( 10.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::warm, 55 ) == Approx( 17.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::warm, 75 ) == Approx( 24.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::warm, 100 ) == Approx( 30.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::grateful, 35 ) == Approx( 13.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::grateful, 55 ) == Approx( 22.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::grateful, 75 ) == Approx( 30.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::grateful, 100 ) == Approx( 36.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::shy, 35 ) == Approx( 6.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::shy, 55 ) == Approx( 12.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::shy, 75 ) == Approx( 18.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::shy, 100 ) == Approx( 22.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::annoyed, 35 ) == Approx( -10.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::annoyed, 55 ) == Approx( -16.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::annoyed, 75 ) == Approx( -22.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::annoyed, 100 ) == Approx( -28.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::sad, 35 ) == Approx( -12.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::sad, 55 ) == Approx( -20.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::sad, 75 ) == Approx( -28.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::sad, 100 ) == Approx( -35.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::angry, 35 ) == Approx( -15.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::angry, 55 ) == Approx( -25.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::angry, 75 ) == Approx( -35.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::angry, 100 ) == Approx( -44.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::afraid, 35 ) == Approx( -12.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::afraid, 55 ) == Approx( -21.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::afraid, 75 ) == Approx( -30.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::afraid, 100 ) == Approx( -36.0 ) );
+    // 中点插值：angry 45 -> -20；happy 45 -> 16
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::angry, 45 ) == Approx( -20.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 45 ) == Approx( 16.0 ) );
+    // 越界 clamp
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::happy, 200 ) == Approx( 34.0 ) );
+    CHECK( ai_emotion_target_morale_offset( ai_emotion_mood::angry, 0 ) == Approx( 0.0 ) );
 
-    // 剩余情绪维持小时数：与每小时 -15 强度对齐，向上取整，夹在 [1,7]
-    CHECK( ai_emotion_morale_duration_hours( 0 ) == 1 );
-    CHECK( ai_emotion_morale_duration_hours( 1 ) == 1 );
-    CHECK( ai_emotion_morale_duration_hours( 15 ) == 1 );
-    CHECK( ai_emotion_morale_duration_hours( 16 ) == 2 );
-    CHECK( ai_emotion_morale_duration_hours( 30 ) == 2 );
-    CHECK( ai_emotion_morale_duration_hours( 31 ) == 3 );
-    CHECK( ai_emotion_morale_duration_hours( 90 ) == 6 );
-    CHECK( ai_emotion_morale_duration_hours( 100 ) == 7 );
-    CHECK( ai_emotion_morale_duration_hours( 200 ) == 7 );
+    // morale_offset 序列化往返与旧文本缺省
+    ai_emotion_state st;
+    st.mood = ai_emotion_mood::angry;
+    st.mood_intensity = 55;
+    st.morale_offset = -25;
+    const std::string txt = ai_emotion_serialize_text( st, "测试", 1 );
+    CHECK( txt.find( "士气偏移: -25" ) != std::string::npos );
+    const ai_emotion_state rt = ai_emotion_parse_text( txt );
+    CHECK( rt.morale_offset == -25 );
+    const ai_emotion_state legacy = ai_emotion_parse_text( "情绪: happy\n情绪强度: 40\n" );
+    CHECK( legacy.morale_offset == 0 );
 }
 
 TEST_CASE( "ai_emotion_morale_sidebar_display_rule", "[ai_emotion]" )
@@ -2071,4 +2086,285 @@ TEST_CASE( "ai_emotion_morale_sidebar_display_rule", "[ai_emotion]" )
     ai_emotion_dialogue_mood_display( nullptr, word, col );
     CHECK( word.empty() );
     CHECK( col == c_light_gray );
+}
+
+TEST_CASE( "ai_emotion_morale_offset_stepping_and_cold_shoulder", "[ai_emotion]" )
+{
+    npc_opinion op;
+    npc_personality pers;
+    // 限步：cur=0, want=-35 -> 首轮 -15，次轮 -30，第三轮 -35
+    ai_emotion_state st;
+    ai_emotion_judge_result j = judge( ai_emotion_mood::angry, ai_emotion_mood_tier::strong );
+    ai_emotion_apply_judge( st, op, pers, j, 10, 1, 10, 1.0 );
+    CHECK( st.mood == ai_emotion_mood::angry );
+    CHECK( st.morale_offset == -15 );
+    ai_emotion_apply_judge( st, op, pers, j, 11, 1, 10, 1.0 );
+    CHECK( st.morale_offset == -30 );
+    ai_emotion_apply_judge( st, op, pers, j, 12, 1, 10, 1.0 );
+    CHECK( st.morale_offset == -44 );
+    // cur=-15, want=-25 时落 -25
+    ai_emotion_state st2;
+    st2.mood = ai_emotion_mood::angry;
+    st2.mood_intensity = 55;
+    st2.morale_offset = -15;
+    st2.mood_turn = 10;
+    st2.last_decay_turn = 10;
+    st2.last_eval_turn = 10;
+    ai_emotion_apply_judge( st2, op, pers, j, 11, 1, 10, 1.0 );
+    CHECK( st2.morale_offset == -30 );
+    // severe 豁免限步
+    ai_emotion_state st3;
+    ai_emotion_judge_result sev = judge( ai_emotion_mood::angry, ai_emotion_mood_tier::strong );
+    sev.severe_offense = true;
+    ai_emotion_apply_judge( st3, op, pers, sev, 10, 1, 10, 1.0 );
+    CHECK( st3.morale_offset == -35 );
+
+    // 低好感冷处理：综合分 -37 -> 反感
+    npc_opinion bad;
+    bad.trust = -2;
+    bad.value = -8;
+    bad.anger = 5;
+    ai_emotion_judge_result sweet = judge( ai_emotion_mood::shy, ai_emotion_mood_tier::medium,
+                                           ai_emotion_opinion_tier::up_slight,
+                                           ai_emotion_opinion_tier::up_clear );
+    ai_emotion_state cs;
+    const ai_emotion_apply_result r = ai_emotion_apply_judge( cs, bad, pers, sweet, 10, 1, 10, 1.0 );
+    CHECK( cs.mood == ai_emotion_mood::annoyed );
+    CHECK( cs.mood_intensity >= 25 );
+    CHECK( cs.mood_intensity <= 35 );
+    CHECK( r.delta.trust == 0 );
+    CHECK( r.delta.value == 0 );
+    CHECK( cs.trust_acc == Approx( 0.0 ) );
+    // sincere_care 豁免
+    ai_emotion_judge_result care = sweet;
+    care.sincere_care = true;
+    ai_emotion_state cs2;
+    ai_emotion_apply_judge( cs2, bad, pers, care, 10, 1, 10, 1.0 );
+    CHECK( cs2.mood == ai_emotion_mood::shy );
+    // 关系友好时不拦截
+    npc_opinion good;
+    good.trust = 10;
+    good.value = 10;
+    ai_emotion_state cs3;
+    ai_emotion_apply_judge( cs3, good, pers, sweet, 10, 1, 10, 1.0 );
+    CHECK( cs3.mood == ai_emotion_mood::shy );
+    CHECK( cs3.mood_intensity == 55 );
+
+    // 心境底色调制：ext_morale=32 时 annoyed medium 基准 55*0.85
+    ai_emotion_judge_result ann = judge( ai_emotion_mood::annoyed, ai_emotion_mood_tier::medium );
+    ai_emotion_state es;
+    ai_emotion_apply_judge( es, op, pers, ann, 10, 1, 10, 1.0, 32 );
+    CHECK( es.mood_intensity == static_cast<int>( std::lround( 55.0 * 0.85 ) ) );
+    // severe 不受 0.85 调制（基准 75）
+    ai_emotion_judge_result ann_sev = judge( ai_emotion_mood::annoyed, ai_emotion_mood_tier::strong );
+    ann_sev.severe_offense = true;
+    ai_emotion_state es2;
+    ai_emotion_apply_judge( es2, op, pers, ann_sev, 10, 1, 10, 1.0, 32 );
+    CHECK( es2.mood_intensity == 75 );
+    // ext_morale=-25 时非 care happy slight 基准 35*0.8
+    ai_emotion_judge_result hap = judge( ai_emotion_mood::happy, ai_emotion_mood_tier::slight );
+    ai_emotion_state es3;
+    ai_emotion_apply_judge( es3, op, pers, hap, 10, 1, 10, 1.0, -25 );
+    CHECK( es3.mood_intensity == static_cast<int>( std::lround( 35.0 * 0.8 ) ) );
+    // sincere_care 时 35*1.1 不被 0.8 折减
+    ai_emotion_judge_result hap_care = hap;
+    hap_care.sincere_care = true;
+    ai_emotion_state es4;
+    ai_emotion_apply_judge( es4, op, pers, hap_care, 10, 1, 10, 1.0, -25 );
+    CHECK( es4.mood_intensity == static_cast<int>( std::lround( 35.0 * 1.1 ) ) );
+    // 残余强度不被乘：angry 40 同 mood mild + ext 32
+    ai_emotion_state es5;
+    es5.mood = ai_emotion_mood::angry;
+    es5.mood_intensity = 40;
+    es5.mood_turn = 10;
+    es5.last_decay_turn = 10;
+    es5.last_eval_turn = 10;
+    ai_emotion_judge_result mild = judge( ai_emotion_mood::angry, ai_emotion_mood_tier::slight );
+    ai_emotion_apply_judge( es5, op, pers, mild, 11, 1, 10, 1.0, 32 );
+    CHECK( es5.mood_intensity >= 40 );
+    CHECK( es5.mood_intensity == 50 );
+}
+
+TEST_CASE( "ai_emotion_stale_ledger_and_reply_seq", "[ai_emotion]" )
+{
+    npc_opinion op;
+    npc_personality pers;
+    ai_emotion_state st;
+    st.mood = ai_emotion_mood::warm;
+    st.mood_intensity = 50;
+    st.morale_offset = 12;
+    st.trust_acc = 95.0;
+    st.offense_streak = 3;
+    st.last_decay_turn = 100;
+    st.last_eval_turn = 100;
+    st.mood_turn = 100;
+    const int now_turn = 100 + 3 * 3600;
+    ai_emotion_judge_result j = judge( ai_emotion_mood::happy, ai_emotion_mood_tier::medium,
+                                       ai_emotion_opinion_tier::up_clear,
+                                       ai_emotion_opinion_tier::up_clear );
+    const npc_opinion delta = ai_emotion_apply_stale_ledger(
+                                  st, op, pers, j, now_turn, 1, 3600, 1.0 );
+    CHECK( ( delta.trust != 0 || delta.value != 0 ) );
+    CHECK( st.mood == ai_emotion_mood::warm );
+    CHECK( st.mood_intensity == 50 );
+    CHECK( st.morale_offset == 12 );
+    CHECK( st.trust_acc == Approx( 95.0 ) );
+    CHECK( st.offense_streak == 3 );
+    CHECK( st.last_decay_turn == 100 );
+    CHECK( st.last_eval_turn == 100 );
+    CHECK( st.daily_delta_trust == delta.trust );
+    // scale=0 返回全 0 且 state 不变
+    ai_emotion_state stz = st;
+    const npc_opinion z = ai_emotion_apply_stale_ledger( stz, op, pers, j, now_turn, 1, 3600, 0.0 );
+    CHECK( z.trust == 0 );
+    CHECK( z.value == 0 );
+    CHECK( stz.mood == ai_emotion_mood::warm );
+    CHECK( stz.daily_delta_trust == st.daily_delta_trust );
+
+    // 回复序号：严格递增与过期判断
+    const character_id cid( 99001 );
+    const int s1 = ai_emotion_begin_reply_turn( cid );
+    const int s2 = ai_emotion_begin_reply_turn( cid );
+    CHECK( s1 < s2 );
+    CHECK( ai_emotion_has_newer_reply_turn( cid, s1 ) );
+    CHECK_FALSE( ai_emotion_has_newer_reply_turn( cid, s2 ) );
+    ai_emotion_reset_status_for_tests();
+}
+
+TEST_CASE( "ai_emotion_morale_sync_integration", "[ai_emotion]" )
+{
+    override_option opt_em( ai_cfg::OPT_EMOTION_ENABLED, "true" );
+    static const morale_type morale_food_good( "morale_food_good" );
+    static const morale_type morale_ai_emotion( "morale_ai_emotion" );
+    npc dummy;
+    dummy.name = "测试员";
+    dummy.setID( character_id( 99002 ), true );
+    dummy.clear_morale();
+    dummy.add_morale( morale_food_good, 30, 30, 2_hours, 1_hours );
+    const int now_turn = to_turn<int>( calendar::turn );
+    const int ext_before = dummy.get_morale_level_excluding( morale_ai_emotion );
+    ai_emotion_state st;
+    st.mood = ai_emotion_mood::angry;
+    st.mood_intensity = 55;
+    st.morale_offset = -25;
+    st.last_decay_turn = now_turn;
+    st.mood_turn = now_turn;
+    st.last_eval_turn = now_turn;
+    st.last_offense_turn = now_turn;
+    ai_emotion_sync_npc_morale( dummy, st, now_turn );
+    // 外部食物点原封不动
+    CHECK( dummy.has_morale( morale_food_good ) == 30 );
+    CHECK( dummy.get_morale_level() >= ext_before - 25 - 1 );
+    CHECK( dummy.get_morale_level() <= ext_before - 25 + 1 );
+    CHECK( dummy.has_morale( morale_ai_emotion ) != 0 );
+    // calm 归 0：清掉投影点并回到外部 E
+    st.mood = ai_emotion_mood::calm;
+    st.mood_intensity = 0;
+    st.morale_offset = 0;
+    ai_emotion_sync_npc_morale( dummy, st, now_turn );
+    CHECK( dummy.has_morale( morale_ai_emotion ) == 0 );
+    CHECK( dummy.get_morale_level() == ext_before );
+    CHECK( dummy.has_morale( morale_food_good ) == 30 );
+    dummy.clear_morale();
+}
+
+TEST_CASE( "ai_portrait_mood_slot_selection", "[ai_emotion]" )
+{
+    // 模拟射命丸·文 15 标签内置包（槽号 1~15）
+    std::vector<expression_slot_info> slots;
+    struct row { int slot; const char *label; const char *tail; };
+    static const row rows[] = {
+        { 1, "半睁眼轻笑", "感觉不错" }, { 2, "惊恐含泪", "感到不快" },
+        { 3, "爽朗大笑", "感觉不错" }, { 4, "娇羞微笑", "非常开心与极度愉悦" },
+        { 5, "温和微笑", "感到平静" }, { 6, "甜蜜开心", "非常开心与感觉很棒" },
+        { 7, "惊羞含泪", "非常开心" }, { 8, "惊讶", "待定" },
+        { 9, "惊讶脸红", "感觉不错与感觉很棒" }, { 10, "慌张冒汗", "感到不快与感到不悦" },
+        { 11, "冷笑", "感到痛苦与极度痛苦" }, { 12, "面无表情", "感到平静" },
+        { 13, "羞怯脸红", "感觉不错" }, { 14, "不悦", "感到不悦" }, { 15, "尴尬无奈", "感觉不错" }
+    };
+    for( const row &r : rows ) {
+        expression_slot_info info;
+        info.slot = r.slot;
+        info.label = r.label;
+        info.tail = r.tail;
+        slots.push_back( info );
+    }
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::happy, 20, 0, 0, 5 ) == 3 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::happy, 40, 0, 0, 5 ) == 6 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::happy, 70, 0, 0, 5 ) == 6 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::warm, 20, 0, 0, 5 ) == 5 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::warm, 40, 0, 0, 5 ) == 5 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::warm, 70, 0, 0, 5 ) == 1 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::shy, 20, 0, 0, 5 ) == 13 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::shy, 40, 0, 0, 5 ) == 4 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::shy, 70, 0, 0, 5 ) == 7 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::sad, 20, 0, 0, 5 ) == 15 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::sad, 40, 0, 0, 5 ) == 15 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::sad, 70, 0, 0, 5 ) == 12 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::annoyed, 20, 0, 0, 5 ) == 14 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::annoyed, 40, 0, 0, 5 ) == 14 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::annoyed, 70, 0, 0, 5 ) == 11 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::angry, 20, 0, 0, 5 ) == 14 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::angry, 40, 0, 0, 5 ) == 14 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::angry, 70, 0, 0, 5 ) == 14 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::afraid, 20, 0, 0, 5 ) == 10 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::afraid, 40, 0, 0, 5 ) == 10 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::afraid, 70, 0, 0, 5 ) == 2 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::grateful, 20, 0, 0, 5 ) == 5 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::grateful, 40, 0, 0, 5 ) == 5 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::grateful, 70, 0, 0, 5 ) == 6 );
+    // calm 士气档
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, -5, 5 ) == 5 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, 15, 5 ) == 5 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, 28, 5 ) == 1 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, 50, 5 ) == 6 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, 65, 5 ) == 6 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, -15, 5 ) == 14 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, -25, 5 ) == 15 );
+    CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, 0, -35, 5 ) == 12 );
+    // auto:false 槽不参与
+    std::vector<expression_slot_info> no6 = slots;
+    for( expression_slot_info &s : no6 ) {
+        if( s.slot == 6 ) {
+            s.auto_flag = false;
+        }
+    }
+    CHECK( ai_pick_mood_portrait_slot( no6, ai_emotion_mood::happy, 40, 0, 0, 5 ) == 3 );
+
+    // 关键词归类优先级
+    CHECK( ai_classify_label_mood( "惊羞含泪" ) == "shy" );
+    CHECK( ai_classify_label_mood( "半睁眼轻笑" ) == "warm" );
+    CHECK( ai_classify_label_mood( "尴尬无奈" ) == "sad" );
+    CHECK( ai_classify_label_mood( "惊讶" ) == "neutral" );
+    CHECK( ai_classify_label_mood( "冷笑" ) == "angry" );
+    CHECK( ai_classify_label_mood( "不悦" ) == "angry" );
+
+    // 文件名解析
+    CHECK( parse_expression_label_from_filename( "1_射命丸·文_微笑_感到平静.png", "射命丸·文" ) == "微笑" );
+    CHECK( parse_expression_label_from_filename( "射命丸·文_微笑_5.png", "射命丸·文" ) == "微笑" );
+    CHECK( parse_expression_label_from_filename( "微笑.png", "射命丸·文" ) == "微笑" );
+    CHECK( parse_expression_label_from_filename( "1_角色_冷笑_感到痛苦与极度痛苦.png", "角色" ) == "冷笑" );
+
+    // 强爆发冲突判定
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 11, "冷笑", {}, ai_emotion_mood::angry, 80, false, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 14, "不悦", {}, ai_emotion_mood::angry, 80, false, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 8, "惊讶", {}, ai_emotion_mood::angry, 80, false, false ) );
+    CHECK( ai_portrait_should_take_over( true, 1, 6, "甜蜜开心", {}, ai_emotion_mood::angry, 80, false, false ) );
+    CHECK( ai_portrait_should_take_over( true, 1, -1, "", {}, ai_emotion_mood::angry, 80, false, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 15, "尴尬无奈", {}, ai_emotion_mood::sad, 70, false, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 12, "面无表情", {}, ai_emotion_mood::sad, 70, false, false ) );
+    CHECK( ai_portrait_should_take_over( true, 1, 5, "温和微笑", {}, ai_emotion_mood::sad, 70, false, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 5, "温和微笑", {}, ai_emotion_mood::angry, 40, false, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( false, 1, -1, "", {}, ai_emotion_mood::angry, 80, true, true ) );
+    // severe 但心情惯性仍是正向：同组标签不接管（保住模型演出的甜蜜/亲近），异组标签才接管
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 6, "甜蜜开心", {}, ai_emotion_mood::happy, 50, true, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 6, "甜蜜开心", {}, ai_emotion_mood::warm, 50, true, false ) );
+    CHECK( ai_portrait_should_take_over( true, 1, 11, "冷笑", {}, ai_emotion_mood::happy, 50, true, false ) );
+    CHECK_FALSE( ai_portrait_should_take_over( true, 1, 5, "温和微笑", {}, ai_emotion_mood::happy, 50, false, true ) );
+    // calm 选图只依赖 morale_level：任意 ext_morale 下结果一致（新 NPC 无情绪文件时与侧栏 morale_word 一致）
+    for( int ext = -60; ext <= 60; ext += 20 ) {
+        CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, ext, 50, 5 ) == 6 );
+        CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, ext, -25, 5 ) == 15 );
+        CHECK( ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, ext, 0, 5 ) == 5 );
+    }
 }

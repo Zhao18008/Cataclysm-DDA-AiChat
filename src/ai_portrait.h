@@ -9,6 +9,8 @@
 struct SDL_Texture;
 class npc;
 class dialogue_window;
+enum class ai_emotion_mood;
+struct ai_emotion_poll_notice;
 
 #if defined(TILES)
 #include "sdl_geometry.h"
@@ -42,6 +44,20 @@ struct expression_manifest {
     int default_slot = -1;
     std::vector<expression_rule> rules;
     std::map<int, std::string> labels; // 编号 → 显示名，手动切换 UI 用
+    // 编号 → 规范英文 mood 名集合（happy/warm/shy/sad/annoyed/angry/afraid/grateful/calm）
+    std::map<int, std::vector<std::string>> slot_moods;
+    std::map<int, int> slot_level; // 编号 → 1~3 显式档位
+    std::map<int, bool> slot_auto; // 只记录显式写了 auto 的槽；查询缺省 true
+};
+
+// 单个表情槽的纯元数据（不依赖 SDL，供纯选槽函数与单测使用）
+struct expression_slot_info {
+    int slot = -1;
+    std::string label;
+    std::string tail;                  // 文件名去 .png 后最后一个 '_' 之后的段，无 '_' 为空串
+    std::vector<std::string> moods;    // manifest 显式 mood 集合，空表示未配置
+    int level = 0;                     // manifest 显式 1~3，0 表示未配置
+    bool auto_flag = true;             // 来自 slot_auto，缺省 true
 };
 
 // 该角色可用的表情编号列表（升序）。无表情包时返回空。
@@ -58,6 +74,34 @@ std::vector<std::string> get_character_expression_labels( const std::string &nam
 int find_character_expression_slot_by_label( const std::string &name, const std::string &label );
 // 清空角色表情元数据缓存（目录扫描 + manifest），换档/退出或改图后可调用。
 void clear_character_expression_cache();
+// 从文件名解析表情 label（纯字符串，不读盘）：剥开头数字前缀、角色名前缀、末尾数字槽号与合法 morale 尾段。
+std::string parse_expression_label_from_filename( const std::string &filename,
+        const std::string &char_name );
+// 适配函数：遍历真实存在的槽收集纯元数据，供实机选槽调用
+std::vector<expression_slot_info> collect_expression_slot_infos( const std::string &name,
+        const expression_manifest &manifest );
+// 标签 → 情绪大类归类（manifest 显式 moods 优先 → 内置 15 标签主归类 → 关键词表 → "none"；
+// 惊讶类返回 "neutral"，生气组统一返回 "angry"）
+std::string ai_classify_label_mood( const std::string &label,
+                                    const std::vector<std::string> &manifest_moods = {} );
+// 纯选槽：按当前情绪/强度/外部士气余量/整体士气档位确定性地选一个槽号（不随机），无可选返回 -1
+int ai_pick_mood_portrait_slot( const std::vector<expression_slot_info> &slots,
+                                ai_emotion_mood mood, int intensity, int ext_morale,
+                                int morale_level, int default_slot );
+// 纯冲突判定：true 表示应按心情映射目标槽切图并标 [心情]，false 表示保留当前立绘不动
+bool ai_portrait_should_take_over( bool auto_enabled, int drive_mode, int tag_slot,
+                                   const std::string &tag_label,
+                                   const std::vector<std::string> &tag_label_manifest_moods,
+                                   ai_emotion_mood mood, int mood_intensity,
+                                   bool severe_offense, bool flip_angry );
+// 记录/读取当前屏幕立绘显示状态（槽号、label、来源）；会话结束清理对应 npc_id
+void ai_note_portrait_display( int npc_id, int slot, const std::string &label,
+                               const std::string &source );
+bool ai_get_portrait_display( int npc_id, int &slot, std::string &label, std::string &source );
+void ai_clear_portrait_display( int npc_id );
+// 情绪裁判结算后按心情刷新立绘（TILES 下切纹理/角标/重绘；非 TILES 为空操作）
+void ai_refresh_portrait_from_settled( dialogue_window &d_win, const npc &who,
+                                       const ai_emotion_poll_notice &n );
 // 按 NPC 实时状态从 manifest 规则中选出匹配的槽号；无匹配返回 -1。
 int match_expression_rule( const expression_manifest &manifest, const npc &who );
 // 按士气档位从文件名末尾的情绪词选图，同档多张随机；无匹配返回 -1。
@@ -77,7 +121,7 @@ void ai_record_expression_choice( npc &who, const std::string &label,
 // 生成「近期表情记录」动态提示词段（无数据/模式关闭/注入条数=0/非 TILES 返回空串）。
 // 只读 npc.ai，过滤 turn 晚于当前回合（时间倒流）以及当前立绘包已不存在的标签。
 std::string ai_expression_history_section( const npc &who );
-// 角标拼装：受选项控制；source 取 "AI" / "手动" / "士气"。
+// 角标拼装：受选项控制；source 取 "AI" / "手动" / "士气" / "心情"。
 std::string format_expression_badge( const std::string &label, const std::string &source );
 // 刷新侧栏士气：显示 morale_word 档位描述与颜色；who == nullptr 时清空。
 void update_dialogue_expression_mood( dialogue_window &d_win, const npc *who );

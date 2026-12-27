@@ -453,5 +453,10 @@
     "id": "morale_sunset",
     "type": "morale_type",
     "text": "Saw the sun set"
+  },
+  {
+    "id": "morale_ai_emotion",
+    "type": "morale_type",
+    "text": "情绪变化"
   }
 ]

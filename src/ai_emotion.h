@@ -85,6 +85,7 @@ struct ai_emotion_state {
     ai_emotion_mood mood = ai_emotion_mood::calm;
     int mood_intensity = 0;      // 0..100
     std::string mood_reason;
+    int morale_offset = 0;       // 对话情绪投影到原版士气(morale)的目标偏移，范围 [-44,44]
     int mood_turn = 0;
     int last_decay_turn = 0;     // 独立整小时衰减游标，只前进不后退
     int last_eval_turn = 0;
@@ -145,10 +146,20 @@ void ai_emotion_decay( ai_emotion_state &state, int now_turn, int turns_per_hour
 // 只读副本预览衰减后的状态，不修改传入对象也不落盘；若来自未来返回默认 calm 状态
 ai_emotion_state ai_emotion_preview_state( const ai_emotion_state &state, int now_turn, int turns_per_hour );
 
+// 情绪 -> 士气目标偏移插值（纯函数）：intensity 先 clamp [0,100]；calm 或 intensity<=0 恒返回 0.0
+double ai_emotion_target_morale_offset( ai_emotion_mood m, int intensity );
+
 // 判定结果 -> 情绪状态与原生 npc_opinion delta（纯逻辑，不修改 cur_op）
+// ext_morale 为不含本项目投影点的外部士气等级，仅用于轻度调制新刺激基准强度
 ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state, const npc_opinion &cur_op,
         const npc_personality &pers, const ai_emotion_judge_result &judge,
-        int now_turn, int now_day, int turns_per_hour, double scale );
+        int now_turn, int now_day, int turns_per_hour, double scale, int ext_morale = 0 );
+
+// 过期轮次只结四维：用 state 的临时副本跑完整 apply_judge 取 delta，只对真实 state 的
+// 日窗口 daily_delta_* 累加（跨天先清零），返回应加到 op_of_u 的 delta；不改 state 其它字段
+npc_opinion ai_emotion_apply_stale_ledger( ai_emotion_state &state, const npc_opinion &cur_op,
+        const npc_personality &pers, const ai_emotion_judge_result &judge,
+        int now_turn, int now_day, int turns_per_hour, double scale, int ext_morale = 0 );
 
 // 反向注入动态 prompt 段：严禁输出任何原生整数、op_of_u 数值或 ±20 阈值；proactive=true 输出精简无标题格式
 std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
@@ -203,6 +214,11 @@ struct ai_emotion_job {
     bool npc_is_male = false;
     int turn = 0;
     int day = 0;
+    // 本进程内单调递增的回复序号（只存内存，不落盘）
+    int reply_seq = 0;
+    // 本轮模型回复最终有效 [[表情:]] 标签对应的槽号与标签（只存内存，不进裁判 prompt）
+    int tag_slot = -1;
+    std::string tag_label;
     std::string player_msg;
     std::string npc_reply;
     std::string context_summary;
@@ -239,6 +255,13 @@ struct ai_emotion_poll_notice {
     std::string fail_reason;
     // 结构化结算结果，供对话窗旁白与侧栏刷新组装使用（原生数值只进 UI，不进 prompt）
     bool settled = false;
+    // 过期轮次：只入账四维 delta，不改心情/立绘/旁白
+    bool stale_ledger_only = false;
+    bool severe_offense = false;
+    bool flip_angry = false;
+    int reply_seq = 0;
+    int tag_slot = -1;
+    std::string tag_label;
     ai_emotion_mood mood = ai_emotion_mood::calm;
     int mood_intensity = 0;
     std::string mood_reason;
@@ -263,14 +286,9 @@ std::string ai_emotion_mood_word_with_degree( ai_emotion_mood m, int intensity )
 std::string ai_emotion_mood_word( const ai_emotion_state &decayed );
 
 // ---- 第 1 层情绪投影进原版 morale（官方简中「心情」）----
-// 情绪 -> 原版 morale 加成映射：intensity 先 clamp 到 [0,100]，<30 轻 / 30~59 中 / >=60 强；
-// calm 或 intensity<=0 返回 0。正负号与数值见实现。
-int ai_emotion_morale_bonus( ai_emotion_mood m, int intensity );
-// 剩余情绪还能维持的小时数：与每小时衰减 15 强度对齐，向上取整 (intensity+14)/15，夹在 [1,7]。
-int ai_emotion_morale_duration_hours( int intensity );
-// 把衰减后的第 1 层情绪投影进 NPC 原版 morale 的两个投影槽（morale_feeling_good / morale_feeling_bad）：
-// 每次先 rem_morale 清旧投影再按当前情绪写入（decay_start=duration，避免与按小时衰减重复）。
-// 总开关关闭时清掉两个投影槽后返回；未来记录 / calm / 加成 0 也清完即返回。
+// 把衰减后的情绪偏移投影进 NPC 原版 morale 的专用点 morale_ai_emotion（文本「情绪变化」）：
+// 用 calc_morale_bonus_for_delta 按外部底色 E 求使整体等级最接近 E + eff_off 的 bonus；
+// 总开关关闭 / 未来记录 / calm / eff_off == 0 时只 rem_morale( morale_ai_emotion ) 不写点。
 void ai_emotion_sync_npc_morale( npc &who, const ai_emotion_state &state, int now_turn );
 
 // 侧栏「心情:」行显示决策（纯函数，供 UI 与单测共用）：
@@ -307,7 +325,13 @@ void ai_emotion_clear_rollback_prompted( const character_id &id );
 void ai_emotion_clear_tasks_for_npc( const character_id &id );
 
 // 每轮有效自由对话落盘后调用：按开关、倍率、敌对状态、回档状态与配置校验后入队或立即发出
-void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::string &npc_reply );
+void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::string &npc_reply,
+                         int reply_seq = 0, int tag_slot = -1, const std::string &tag_label = "" );
+
+// 会话内回复序号（纯内存，不落盘）：发起一轮流式回复前调用，返回本 NPC 本进程内新分配的序号
+int ai_emotion_begin_reply_turn( character_id npc_id );
+// 该序号是否已过期（内存里已有更新的回复轮次开始）
+bool ai_emotion_has_newer_reply_turn( character_id npc_id, int seq );
 
 // 主线程周期泵：推进网络 pump，对所有终态请求 release_request 后按顺序安全结算并派发下一任务
 void ai_emotion_poll( std::vector<ai_emotion_poll_notice> *out_notices = nullptr );

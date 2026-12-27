@@ -501,6 +501,113 @@ int player_morale::get_level() const
     return level;
 }
 
+int player_morale::get_level_excluding( const morale_type &type ) const
+{
+    const morale_mult mult = get_temper_mult();
+
+    int sum_of_positive_squares = 0;
+    int sum_of_negative_squares = 0;
+
+    for( const morale_point &m : points ) {
+        if( m.matches( type ) ) {
+            continue;
+        }
+        const int bonus = m.get_net_bonus( mult );
+        if( bonus > 0 ) {
+            sum_of_positive_squares += std::pow( bonus, 2 );
+        } else {
+            sum_of_negative_squares += std::pow( bonus, 2 );
+        }
+    }
+
+    int lv = std::sqrt( sum_of_positive_squares ) - std::sqrt( sum_of_negative_squares );
+    if( took_prozac ) {
+        lv *= morale_mults::prozac;
+        if( took_prozac_bad ) {
+            lv *= morale_mults::prozac_bad;
+        }
+    }
+    return lv;
+}
+
+int player_morale::calc_projection_bonus_for_delta( const morale_type &type, int target_delta ) const
+{
+    if( target_delta == 0 ) {
+        return 0;
+    }
+    const morale_mult mult = get_temper_mult();
+    const int e_level = get_level_excluding( type );
+
+    int base_pos = 0;
+    int base_neg = 0;
+    for( const morale_point &m : points ) {
+        if( m.matches( type ) ) {
+            continue;
+        }
+        const int nb = m.get_net_bonus( mult );
+        if( nb > 0 ) {
+            base_pos += std::pow( nb, 2 );
+        } else {
+            base_neg += std::pow( nb, 2 );
+        }
+    }
+
+    const double target = static_cast<double>( e_level ) + static_cast<double>( target_delta );
+    const double s_pos = static_cast<double>( base_pos );
+    const double s_neg = static_cast<double>( base_neg );
+    int b0 = 0;
+    if( target_delta > 0 ) {
+        const double base_sqrt = std::sqrt( s_pos );
+        const double inc = std::max( 0.0, ( base_sqrt + target_delta ) * ( base_sqrt + target_delta ) - s_pos );
+        const double p_est = std::sqrt( inc );
+        b0 = static_cast<int>( std::ceil( p_est / std::max( 0.05, mult.good ) ) );
+    } else {
+        double pm = took_prozac ? morale_mults::prozac.bad : 1.0;
+        if( took_prozac_bad ) {
+            pm *= morale_mults::prozac_bad.bad;
+        }
+        const double need = ( -static_cast<double>( target_delta ) ) / std::max( 0.05, pm );
+        const double need_root = std::sqrt( std::max( 0.0, 2.0 * std::sqrt( s_neg ) * need + need * need ) );
+        b0 = -static_cast<int>( std::ceil( need_root / std::max( 0.05, mult.bad ) ) );
+    }
+
+    const auto level_with = [&]( int c ) {
+        double sp = s_pos;
+        double sn = s_neg;
+        if( c != 0 ) {
+            const double nb = static_cast<int>( c * ( c >= 0 ? mult.good : mult.bad ) );
+            if( nb > 0 ) {
+                sp += nb * nb;
+            } else {
+                sn += nb * nb;
+            }
+        }
+        int lv = static_cast<int>( std::sqrt( sp ) - std::sqrt( sn ) );
+        if( took_prozac ) {
+            lv *= morale_mults::prozac;
+            if( took_prozac_bad ) {
+                lv *= morale_mults::prozac_bad;
+            }
+        }
+        return lv;
+    };
+
+    int best_b = 0;
+    int best_err = std::abs( level_with( 0 ) - static_cast<int>( target ) );
+    for( int c = b0 - 64; c <= b0 + 64; ++c ) {
+        if( c == 0 ) {
+            continue;
+        }
+        const int lv = level_with( c );
+        const int err = std::abs( lv - static_cast<int>( target ) );
+        if( err < best_err || ( err == best_err && std::abs( c ) < std::abs( best_b ) ) ) {
+            best_err = err;
+            best_b = c;
+        }
+    }
+    return best_b;
+}
+
 void player_morale::decay( const time_duration &ticks )
 {
     const auto do_decay = [ &ticks ]( morale_point & m ) {

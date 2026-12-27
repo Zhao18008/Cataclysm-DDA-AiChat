@@ -16,6 +16,7 @@
 #include "ai_context.h"
 #include "ai_emotion.h"
 #include "ai_proactive.h"
+#include "morale.h"
 #include "calendar.h"
 #include "cata_path.h"
 #include "cata_utility.h"
@@ -66,6 +67,9 @@ static SDL_Texture *load_character_picture( const cata_path &path )
     return texture;
 }
 
+#endif // TILES
+
+// ===== 表情元数据（公共非 SDL 区：TILES 与非 TILES 均可编译）=====
 // 多表情立绘：目录即注册表。
 // 目录名 = 角色名（portrait_id 或显示名），文件名 = <任意表情词>_<编号>.png。
 // 代码只认末尾 _(\d+)\.png$ 的数字，表情词不参与匹配，可随意改名/翻译/增删。
@@ -142,12 +146,24 @@ static character_expression_pack scan_expression_files( const cata_path &dir )
 {
     character_expression_pack pack;
     pack.dir = dir;
+    std::vector<std::string> unnumbered;
     for( const cata_path &file : get_files_from_path( std::string( ".png" ), dir, false, true ) ) {
         const std::string filename = file.get_unrelative_path().filename().u8string();
         const int slot = expression_slot_from_filename( filename );
         if( slot >= 0 ) {
             pack.files.emplace( slot, filename );
+        } else if( filename != "toast.png" ) {
+            unnumbered.push_back( filename );
         }
+    }
+    // 无数字编号的 png（排除 toast.png）：按字典序分配最小未占用正整数槽号
+    std::sort( unnumbered.begin(), unnumbered.end() );
+    int next_id = 1;
+    for( const std::string &filename : unnumbered ) {
+        while( pack.files.count( next_id ) > 0 ) {
+            ++next_id;
+        }
+        pack.files.emplace( next_id, filename );
     }
     return pack;
 }
@@ -206,6 +222,8 @@ std::vector<int> get_character_expression_slots( const std::string &name )
     return result;
 }
 
+#if defined( TILES )
+
 SDL_Texture *get_character_expression( const std::string &name, int slot )
 {
     const auto pack = find_character_expressions( name );
@@ -223,6 +241,55 @@ SDL_Texture *get_character_expression( const std::string &name, int slot )
     return load_character_picture( pack.dir / it->second );
 }
 
+#else // TILES
+
+SDL_Texture *get_character_expression( const std::string &name, int slot )
+{
+    ( void )name;
+    ( void )slot;
+    return nullptr;
+}
+
+#endif // TILES
+
+// manifest mood 名映射成规范英文 key（兼容中文别名）
+static std::string em_normalize_manifest_mood( const std::string &raw )
+{
+    if( raw == "happy" || raw == "warm" || raw == "shy" || raw == "sad" ||
+        raw == "annoyed" || raw == "angry" || raw == "afraid" || raw == "grateful" ||
+        raw == "calm" ) {
+        return raw;
+    }
+    if( raw == "愉快" ) {
+        return "happy";
+    }
+    if( raw == "亲近" ) {
+        return "warm";
+    }
+    if( raw == "害羞" ) {
+        return "shy";
+    }
+    if( raw == "低落" ) {
+        return "sad";
+    }
+    if( raw == "烦躁" ) {
+        return "annoyed";
+    }
+    if( raw == "生气" ) {
+        return "angry";
+    }
+    if( raw == "害怕" ) {
+        return "afraid";
+    }
+    if( raw == "感激" ) {
+        return "grateful";
+    }
+    if( raw == "平静" ) {
+        return "calm";
+    }
+    return std::string();
+}
+
 expression_manifest load_expression_manifest( const std::string &name )
 {
     const auto cached = g_expression_manifest_cache.find( name );
@@ -230,14 +297,17 @@ expression_manifest load_expression_manifest( const std::string &name )
         return cached->second;
     }
     expression_manifest result;
-    const cata_path manifest_path = PATH_INFO::gfxdir() / "character_picture" / name / "manifest.json";
+    const character_expression_pack pack = find_character_expressions( name );
+    const cata_path manifest_path = !pack.dir.empty()
+                                    ? ( pack.dir / "manifest.json" )
+                                    : ( PATH_INFO::gfxdir() / "character_picture" / name / "manifest.json" );
     read_from_file_optional_json( manifest_path, [&]( const JsonValue &jsin ) {
         if( !jsin.test_object() ) {
             return;
         }
         const JsonObject jo = jsin.get_object();
-        // 以下字段代码不依赖，但必须读掉，否则 CDDA 的 JsonObject 析构会报
-        // "Unread data. Invalid or misplaced field name" 的 debugmsg。
+        // 未知/未读键不再触发 Unread data debugmsg；已识别字段照常解析
+        jo.allow_omitted_members();
         if( jo.has_string( "key" ) ) {
             jo.get_string( "key" );
         }
@@ -249,18 +319,52 @@ expression_manifest load_expression_manifest( const std::string &name )
         }
         if( jo.has_array( "slots" ) ) {
             for( const JsonObject slot : jo.get_array( "slots" ) ) {
-                const int id = slot.has_int( "id" ) ? slot.get_int( "id" ) : -1;
+                slot.allow_omitted_members();
+                const std::string file_str = slot.has_string( "file" ) ? slot.get_string( "file" ) : "";
+                int id = slot.has_int( "id" ) ? slot.get_int( "id" ) : -1;
+                if( !file_str.empty() ) {
+                    // file 字段反查真实槽号：优先文件真实槽，id 与文件名槽冲突时以文件名为准
+                    for( const auto &entry : pack.files ) {
+                        if( entry.second == file_str ) {
+                            if( id < 0 || ( pack.files.count( id ) > 0 &&
+                                            pack.files.at( id ) != file_str ) ) {
+                                id = entry.first;
+                            }
+                            break;
+                        }
+                    }
+                }
                 if( id < 0 ) {
                     continue;
-                }
-                if( slot.has_string( "file" ) ) {
-                    slot.get_string( "file" ); // 图片按目录扫描+编号定位，此字段仅作人可读映射
                 }
                 if( slot.has_string( "label" ) ) {
                     result.labels[id] = slot.get_string( "label" );
                 }
+                if( slot.has_array( "moods" ) ) {
+                    std::vector<std::string> moods;
+                    for( JsonValue jv : slot.get_array( "moods" ) ) {
+                        if( !jv.test_string() ) {
+                            continue;
+                        }
+                        const std::string nm = em_normalize_manifest_mood( jv.get_string() );
+                        if( !nm.empty() &&
+                            std::find( moods.begin(), moods.end(), nm ) == moods.end() ) {
+                            moods.push_back( nm );
+                        }
+                    }
+                    if( !moods.empty() ) {
+                        result.slot_moods[id] = moods;
+                    }
+                }
+                if( slot.has_int( "level" ) ) {
+                    result.slot_level[id] = std::max( 1, std::min( 3, slot.get_int( "level" ) ) );
+                }
+                if( slot.has_bool( "auto" ) ) {
+                    result.slot_auto[id] = slot.get_bool( "auto" );
+                }
                 if( slot.has_object( "when" ) ) {
                     const JsonObject when = slot.get_object( "when" );
+                    when.allow_omitted_members();
                     expression_rule rule;
                     rule.slot = id;
                     if( when.has_string( "state" ) ) {
@@ -309,55 +413,77 @@ std::string get_character_expression_label( const std::string &name, int slot )
         return label_it->second;
     }
 
-    std::string label = it->second;
-    const size_t ext = label.rfind( ".png" );
-    if( ext != std::string::npos ) {
-        label.erase( ext );
-    }
-    const std::string prefix = name + "_";
-    // 格式一：前缀编号 1_射命丸·文_半睁眼微笑 → 去开头数字 + 角色名前缀
-    const size_t first_us = label.find( '_' );
-    if( first_us != std::string::npos && first_us > 0 &&
-        label.find_first_not_of( "0123456789", 0, first_us ) == std::string::npos ) {
-        label.erase( 0, first_us + 1 );
-        if( label.compare( 0, prefix.size(), prefix ) == 0 ) {
-            label.erase( 0, prefix.size() );
-        }
-        return label;
-    }
-    // 格式二：末尾编号 射命丸·文_害羞_4 → 去末尾数字 + 角色名前缀
-    const size_t last_us = label.rfind( '_' );
-    if( last_us != std::string::npos &&
-        label.find_first_not_of( "0123456789", last_us + 1 ) == std::string::npos ) {
-        label.erase( last_us );
-    }
-    if( label.compare( 0, prefix.size(), prefix ) == 0 ) {
-        label.erase( 0, prefix.size() );
-    }
-    return label;
+    return parse_expression_label_from_filename( it->second, name );
 }
 
-// 角色全部可用表情标签（去重保序）。优先 manifest.labels（按槽号升序），
-// 无 manifest 或 labels 为空时回退遍历各槽、用 get_character_expression_label 从文件名兜底。
-// 无图返回空 vector。
+std::string parse_expression_label_from_filename( const std::string &filename,
+        const std::string &char_name )
+{
+    std::string s = filename;
+    const size_t ext = s.rfind( ".png" );
+    if( ext != std::string::npos ) {
+        s.erase( ext );
+    }
+    // 第一步：剥开头数字前缀（1_射命丸·文_微笑 → 射命丸·文_微笑）
+    const size_t first_us = s.find( '_' );
+    if( first_us != std::string::npos && first_us > 0 &&
+        s.substr( 0, first_us ).find_first_not_of( "0123456789" ) == std::string::npos ) {
+        s.erase( 0, first_us + 1 );
+    }
+    // 第二步：剥角色名前缀
+    if( !char_name.empty() ) {
+        const std::string prefix = char_name + "_";
+        if( s.compare( 0, prefix.size(), prefix ) == 0 ) {
+            s.erase( 0, prefix.size() );
+        }
+    }
+    // 第三步：剥末尾纯数字槽号（微笑_5 → 微笑）
+    const size_t last_us = s.rfind( '_' );
+    if( last_us != std::string::npos && last_us + 1 < s.size() &&
+        s.substr( last_us + 1 ).find_first_not_of( "0123456789" ) == std::string::npos ) {
+        s.erase( last_us );
+    }
+    // 第四步：剥末尾合法 morale 尾段（微笑_感到平静 → 微笑；多词用「与」分隔）
+    const size_t mu = s.rfind( '_' );
+    if( mu != std::string::npos && mu > 0 && mu + 1 < s.size() ) {
+        const std::string tail = s.substr( mu + 1 );
+        static const std::vector<std::string> morale_words = {
+            "极度愉悦", "非常开心", "感觉很棒", "感觉不错", "感到平静",
+            "感到不悦", "感到不快", "感到痛苦", "极度痛苦"
+        };
+        static const std::string sep = "与";
+        bool all_ok = true;
+        bool any = false;
+        size_t pos = 0;
+        while( pos <= tail.size() ) {
+            const size_t end = tail.find( sep, pos );
+            const std::string part = tail.substr( pos, end == std::string::npos
+                                                  ? std::string::npos : end - pos );
+            if( part.empty() ||
+                std::find( morale_words.begin(), morale_words.end(), part ) == morale_words.end() ) {
+                all_ok = false;
+                break;
+            }
+            any = true;
+            if( end == std::string::npos ) {
+                break;
+            }
+            pos = end + std::string( "与" ).size();
+        }
+        if( all_ok && any ) {
+            const std::string cand = s.substr( 0, mu );
+            if( !cand.empty() ) {
+                s = cand;
+            }
+        }
+    }
+    return s;
+}
+
+// 角色全部可用表情标签（去重保序）：只遍历真实存在的槽，天然无幽灵标签。
 std::vector<std::string> get_character_expression_labels( const std::string &name )
 {
     std::vector<std::string> out;
-    const expression_manifest manifest = load_expression_manifest( name );
-    // manifest.labels 是 map<int,string>，迭代天然按槽号升序，保序且去重
-    for( const auto &entry : manifest.labels ) {
-        const std::string &label = entry.second;
-        if( label.empty() ) {
-            continue;
-        }
-        if( std::find( out.begin(), out.end(), label ) == out.end() ) {
-            out.push_back( label );
-        }
-    }
-    if( !out.empty() ) {
-        return out;
-    }
-    // manifest 缺失或没有 label：从文件名兜底
     const character_expression_pack pack = find_character_expressions( name );
     for( const auto &entry : pack.files ) {
         const std::string label = get_character_expression_label( name, entry.first );
@@ -371,19 +497,19 @@ std::vector<std::string> get_character_expression_labels( const std::string &nam
     return out;
 }
 
-// 按标签精确反查槽号：manifest.labels 命中优先，再从文件名兜底；未命中返回 -1。
+// 按标签精确反查槽号：manifest.labels 命中优先（必须真实存在于 pack.files），再从文件名兜底。
 int find_character_expression_slot_by_label( const std::string &name, const std::string &label )
 {
     if( label.empty() ) {
         return -1;
     }
     const expression_manifest manifest = load_expression_manifest( name );
+    const character_expression_pack pack = find_character_expressions( name );
     for( const auto &entry : manifest.labels ) {
-        if( entry.second == label ) {
+        if( entry.second == label && pack.files.count( entry.first ) > 0 ) {
             return entry.first;
         }
     }
-    const character_expression_pack pack = find_character_expressions( name );
     for( const auto &entry : pack.files ) {
         if( get_character_expression_label( name, entry.first ) == label ) {
             return entry.first;
@@ -391,6 +517,8 @@ int find_character_expression_slot_by_label( const std::string &name, const std:
     }
     return -1;
 }
+
+#if defined( TILES )
 
 // 数据驱动的状态比较：把 NPC 的实时状态映射为一个整数，再按 op 与 value 比较。
 // state 不认识时返回 false（跳过该规则），绝不猜测。
@@ -1015,43 +1143,7 @@ SDL_Texture *get_npc_dynamic_picture( int npc_id )
 
 #else // TILES
 
-// ---- 非 TILES 空实现：元数据/规则/路径接口返回空或默认值 ----
-std::vector<int> get_character_expression_slots( const std::string &name )
-{
-    ( void )name;
-    return {};
-}
-
-expression_manifest load_expression_manifest( const std::string &name )
-{
-    ( void )name;
-    return expression_manifest();
-}
-
-std::string get_character_expression_label( const std::string &name, int slot )
-{
-    ( void )name;
-    ( void )slot;
-    return std::string();
-}
-
-std::vector<std::string> get_character_expression_labels( const std::string &name )
-{
-    ( void )name;
-    return {};
-}
-
-int find_character_expression_slot_by_label( const std::string &name, const std::string &label )
-{
-    ( void )name;
-    ( void )label;
-    return -1;
-}
-
-void clear_character_expression_cache()
-{
-}
-
+// ---- 非 TILES 空实现：仅保留三个依赖 SDL 实机路径的规则/路径接口 ----
 int match_expression_rule( const expression_manifest &manifest, const npc &who )
 {
     ( void )manifest;
@@ -1073,6 +1165,438 @@ std::string get_npc_dynamic_picture_path( int npc_id )
 }
 
 #endif // TILES
+
+// ===== 心情映射选槽与冲突判定（纯逻辑，不依赖 SDL，TILES / 非 TILES 共用）=====
+
+// 内置 15 标签精确默认表：(mood, label) -> 适用档位集合
+static std::vector<int> builtin_levels_for_label( const std::string &mood_key,
+        const std::string &label )
+{
+    if( mood_key == "happy" ) {
+        if( label == "爽朗大笑" ) {
+            return { 1 };
+        }
+        if( label == "甜蜜开心" ) {
+            return { 2, 3 };
+        }
+        return {};
+    }
+    if( mood_key == "warm" ) {
+        if( label == "温和微笑" ) {
+            return { 1, 2 };
+        }
+        if( label == "半睁眼轻笑" ) {
+            return { 3 };
+        }
+        return {};
+    }
+    if( mood_key == "grateful" ) {
+        if( label == "温和微笑" ) {
+            return { 1, 2 };
+        }
+        if( label == "甜蜜开心" ) {
+            return { 3 };
+        }
+        return {};
+    }
+    if( mood_key == "shy" ) {
+        if( label == "羞怯脸红" ) {
+            return { 1 };
+        }
+        if( label == "娇羞微笑" ) {
+            return { 2 };
+        }
+        if( label == "惊羞含泪" ) {
+            return { 3 };
+        }
+        return {};
+    }
+    if( mood_key == "sad" ) {
+        if( label == "尴尬无奈" ) {
+            return { 1, 2 };
+        }
+        if( label == "面无表情" ) {
+            return { 3 };
+        }
+        return {};
+    }
+    if( mood_key == "annoyed" ) {
+        if( label == "不悦" ) {
+            return { 1, 2 };
+        }
+        if( label == "冷笑" ) {
+            return { 3 };
+        }
+        return {};
+    }
+    if( mood_key == "angry" ) {
+        if( label == "不悦" ) {
+            return { 1, 2, 3 };
+        }
+        return {};
+    }
+    if( mood_key == "afraid" ) {
+        if( label == "慌张冒汗" ) {
+            return { 1, 2 };
+        }
+        if( label == "惊恐含泪" ) {
+            return { 3 };
+        }
+        return {};
+    }
+    return {};
+}
+
+// 标签是否属于内置 15 标签精确表（是则不走后缀推档）
+static bool builtin_label_known( const std::string &label )
+{
+    static const std::vector<std::string> known = {
+        "爽朗大笑", "甜蜜开心", "温和微笑", "半睁眼轻笑", "羞怯脸红", "娇羞微笑",
+        "惊羞含泪", "惊讶脸红", "尴尬无奈", "面无表情", "不悦", "冷笑",
+        "慌张冒汗", "惊恐含泪", "惊讶"
+    };
+    return std::find( known.begin(), known.end(), label ) != known.end();
+}
+
+// 通用文件名后缀推档（供未配 level 的非内置槽使用）
+static int suffix_level_for_tail( const std::string &tail )
+{
+    static const std::vector<std::string> level3 = {
+        "极度愉悦", "非常开心", "极度痛苦", "感到非常开心", "感到非常痛苦"
+    };
+    static const std::vector<std::string> level2 = { "感觉很棒", "感到不悦", "感到不快" };
+    static const std::vector<std::string> level1 = { "感觉不错", "感到平静" };
+    static const std::string sep = "与";
+    int best = 0;
+    size_t pos = 0;
+    while( pos <= tail.size() ) {
+        const size_t end = tail.find( sep, pos );
+        const std::string part = tail.substr( pos, end == std::string::npos
+                                              ? std::string::npos : end - pos );
+        if( std::find( level3.begin(), level3.end(), part ) != level3.end() ) {
+            return 3;
+        }
+        if( std::find( level2.begin(), level2.end(), part ) != level2.end() ) {
+            best = std::max( best, 2 );
+        } else if( std::find( level1.begin(), level1.end(), part ) != level1.end() ) {
+            best = std::max( best, 1 );
+        }
+        if( end == std::string::npos ) {
+            break;
+        }
+        pos = end + std::string( "与" ).size();
+    }
+    return best > 0 ? best : 2;
+}
+
+std::string ai_classify_label_mood( const std::string &label,
+                                    const std::vector<std::string> &manifest_moods )
+{
+    if( !manifest_moods.empty() ) {
+        return manifest_moods.front();
+    }
+    // 内置 15 标签主归类
+    if( label == "爽朗大笑" || label == "甜蜜开心" ) {
+        return "happy";
+    }
+    if( label == "温和微笑" || label == "半睁眼轻笑" ) {
+        return "warm";
+    }
+    if( label == "羞怯脸红" || label == "娇羞微笑" || label == "惊讶脸红" || label == "惊羞含泪" ) {
+        return "shy";
+    }
+    if( label == "不悦" || label == "冷笑" ) {
+        return "angry";
+    }
+    if( label == "尴尬无奈" ) {
+        return "sad";
+    }
+    if( label == "面无表情" ) {
+        return "calm";
+    }
+    if( label == "惊恐含泪" || label == "慌张冒汗" ) {
+        return "afraid";
+    }
+    if( label == "惊讶" ) {
+        return "neutral";
+    }
+    // 关键词表（从上到下先中先得）
+    static const std::vector<std::pair<std::string, std::vector<std::string>>> keyword_groups = {
+        { "shy", { "羞", "脸红", "羞涩" } },
+        { "angry", { "怒", "生气", "不悦", "冷哼", "冷笑", "嘲讽", "恼", "愤", "烦躁", "不耐烦" } },
+        { "afraid", { "恐", "怕", "慌", "紧张", "冒汗", "惊惶", "惊吓", "不安" } },
+        { "sad", { "难过", "伤心", "悲", "沮丧", "哭", "泣", "泪", "尴尬", "无奈", "无语", "苦笑", "委屈", "失落" } },
+        { "warm", { "温柔", "温和", "轻笑", "微笑", "含笑", "宠溺", "亲昵" } },
+        { "happy", { "大笑", "开心", "高兴", "喜悦", "愉快", "甜", "兴奋", "笑", "乐" } },
+        { "neutral", { "惊讶", "吃惊", "愣住" } },
+        { "calm", { "平静", "面无表情", "无表情", "淡定", "冷淡", "常态" } },
+    };
+    for( const auto &group : keyword_groups ) {
+        for( const std::string &kw : group.second ) {
+            if( label.find( kw ) != std::string::npos ) {
+                return group.first;
+            }
+        }
+    }
+    return "none";
+}
+
+std::vector<expression_slot_info> collect_expression_slot_infos( const std::string &name,
+        const expression_manifest &manifest )
+{
+    std::vector<expression_slot_info> out;
+    const character_expression_pack pack = find_character_expressions( name );
+    for( const auto &entry : pack.files ) {
+        expression_slot_info info;
+        info.slot = entry.first;
+        info.label = get_character_expression_label( name, entry.first );
+        const std::string &file = entry.second;
+        const size_t dot = file.rfind( ".png" );
+        const size_t us = file.rfind( '_', dot == std::string::npos ? std::string::npos : dot - 1 );
+        if( us != std::string::npos && dot != std::string::npos && us + 1 < dot ) {
+            info.tail = file.substr( us + 1, dot - us - 1 );
+        }
+        const auto moods_it = manifest.slot_moods.find( info.slot );
+        if( moods_it != manifest.slot_moods.end() ) {
+            info.moods = moods_it->second;
+        }
+        const auto level_it = manifest.slot_level.find( info.slot );
+        if( level_it != manifest.slot_level.end() ) {
+            info.level = level_it->second;
+        }
+        const auto auto_it = manifest.slot_auto.find( info.slot );
+        info.auto_flag = auto_it == manifest.slot_auto.end() ? true : auto_it->second;
+        out.push_back( info );
+    }
+    return out;
+}
+
+static bool slot_excluded_from_auto( const expression_slot_info &s )
+{
+    if( !s.auto_flag ) {
+        return true;
+    }
+    if( s.label == "待定" ) {
+        return true;
+    }
+    if( s.tail.find( "待定" ) != std::string::npos ) {
+        return true;
+    }
+    return false;
+}
+
+int ai_pick_mood_portrait_slot( const std::vector<expression_slot_info> &slots,
+                                ai_emotion_mood mood, int intensity, int ext_morale,
+                                int morale_level, int default_slot )
+{
+    if( slots.empty() ) {
+        return -1;
+    }
+    // 候选：排除 auto:false 与「待定」
+    std::vector<const expression_slot_info *> cands;
+    for( const expression_slot_info &s : slots ) {
+        if( !slot_excluded_from_auto( s ) ) {
+            cands.push_back( &s );
+        }
+    }
+    if( cands.empty() ) {
+        return -1;
+    }
+    const std::string mood_key = ai_emotion_mood_name( mood );
+    if( mood == ai_emotion_mood::calm ) {
+        // calm：按整体士气档位选图（显式 morale_word → label 定死表）
+        const std::string mw = morale_word( morale_level );
+        static const std::vector<std::pair<std::string, std::string>> calm_table = {
+            { "极度愉悦", "甜蜜开心" }, { "非常开心", "甜蜜开心" }, { "感觉很棒", "半睁眼轻笑" },
+            { "感觉不错", "温和微笑" }, { "感到平静", "温和微笑" }, { "感到不悦", "不悦" },
+            { "感到不快", "尴尬无奈" }, { "感到痛苦", "面无表情" }, { "极度痛苦", "面无表情" }
+        };
+        std::string want_label;
+        for( const auto &kv : calm_table ) {
+            if( kv.first == mw ) {
+                want_label = kv.second;
+                break;
+            }
+        }
+        if( !want_label.empty() ) {
+            int best = -1;
+            for( const expression_slot_info *s : cands ) {
+                if( s->label == want_label && ( best < 0 || s->slot < best ) ) {
+                    best = s->slot;
+                }
+            }
+            if( best >= 0 ) {
+                return best;
+            }
+        }
+        const std::string wanted = ( morale_level > -10 && morale_level < 10 ) ? "感到平静" : mw;
+        int best = -1;
+        static const std::string sep = "与";
+        for( const expression_slot_info *s : cands ) {
+            size_t pos = 0;
+            while( pos <= s->tail.size() ) {
+                const size_t end = s->tail.find( sep, pos );
+                const std::string part = s->tail.substr( pos, end == std::string::npos
+                                                       ? std::string::npos : end - pos );
+                if( part == wanted ) {
+                    if( best < 0 || s->slot < best ) {
+                        best = s->slot;
+                    }
+                    break;
+                }
+                if( end == std::string::npos ) {
+                    break;
+                }
+                pos = end + std::string( "与" ).size();
+            }
+        }
+        if( best >= 0 ) {
+            return best;
+        }
+        if( default_slot >= 0 ) {
+            for( const expression_slot_info *s : cands ) {
+                if( s->slot == default_slot ) {
+                    return default_slot;
+                }
+            }
+        }
+        int min_slot = cands.front()->slot;
+        for( const expression_slot_info *s : cands ) {
+            min_slot = std::min( min_slot, s->slot );
+        }
+        return min_slot;
+    }
+
+    // 非 calm：视觉档位
+    int raw_tier = intensity < 30 ? 1 : ( intensity < 60 ? 2 : 3 );
+    const bool neg_mood = mood == ai_emotion_mood::annoyed || mood == ai_emotion_mood::angry ||
+                          mood == ai_emotion_mood::sad || mood == ai_emotion_mood::afraid;
+    if( neg_mood && ext_morale >= 10 ) {
+        raw_tier = std::max( 1, raw_tier - 1 );
+    }
+    if( !neg_mood && ext_morale <= -10 ) {
+        raw_tier = std::max( 1, raw_tier - 1 );
+    }
+    // 极端负余量压制：非 calm 正向情绪且轻强度时改走 calm 士气档规则
+    if( !neg_mood && intensity < 30 && ext_morale <= -35 ) {
+        return ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, ext_morale,
+                                           morale_level, default_slot );
+    }
+
+    // 收集候选槽的 moods 与 levels
+    struct cand_info {
+        int slot;
+        std::vector<int> levels;
+    };
+    std::vector<cand_info> matched;
+    for( const expression_slot_info *s : cands ) {
+        std::vector<std::string> slot_moods;
+        std::vector<int> levels;
+        if( !s->moods.empty() ) {
+            slot_moods = s->moods;
+            if( s->level > 0 ) {
+                levels = { s->level };
+            } else {
+                levels = { suffix_level_for_tail( s->tail ) };
+            }
+        } else {
+            const std::vector<int> bl = builtin_levels_for_label( mood_key, s->label );
+            if( !bl.empty() ) {
+                slot_moods = { mood_key };
+                levels = bl;
+            } else if( builtin_label_known( s->label ) ) {
+                // 内置标签但该 mood 不适用
+                slot_moods = {};
+            } else {
+                const std::string cls = ai_classify_label_mood( s->label );
+                if( cls == mood_key ) {
+                    slot_moods = { mood_key };
+                    levels = { suffix_level_for_tail( s->tail ) };
+                } else {
+                    slot_moods = {};
+                }
+            }
+        }
+        if( std::find( slot_moods.begin(), slot_moods.end(), mood_key ) == slot_moods.end() ) {
+            continue;
+        }
+        cand_info ci;
+        ci.slot = s->slot;
+        ci.levels = levels;
+        matched.push_back( ci );
+    }
+    if( matched.empty() ) {
+        // 回退 calm 士气档规则 → default_slot → 最小槽
+        return ai_pick_mood_portrait_slot( slots, ai_emotion_mood::calm, 0, ext_morale,
+                                           morale_level, default_slot );
+    }
+    // 优先 levels 含目标 tier；否则 |level - tier| 最小；并列取最小槽号
+    int best_slot = -1;
+    int best_diff = 999;
+    for( const cand_info &ci : matched ) {
+        int diff = 999;
+        for( int lv : ci.levels ) {
+            if( lv == raw_tier ) {
+                diff = 0;
+                break;
+            }
+            diff = std::min( diff, std::abs( lv - raw_tier ) );
+        }
+        if( diff < best_diff || ( diff == best_diff && ( best_slot < 0 || ci.slot < best_slot ) ) ) {
+            best_diff = diff;
+            best_slot = ci.slot;
+        }
+    }
+    return best_slot;
+}
+
+bool ai_portrait_should_take_over( bool auto_enabled, int drive_mode, int tag_slot,
+                                   const std::string &tag_label,
+                                   const std::vector<std::string> &tag_label_manifest_moods,
+                                   ai_emotion_mood mood, int mood_intensity,
+                                   bool severe_offense, bool flip_angry )
+{
+    if( !auto_enabled ) {
+        return false;
+    }
+    if( drive_mode == 0 ) {
+        return true;
+    }
+    if( tag_slot < 0 ) {
+        return true;
+    }
+    const bool strong_burst = severe_offense || flip_angry ||
+                              ( ( mood == ai_emotion_mood::angry || mood == ai_emotion_mood::sad ||
+                                  mood == ai_emotion_mood::afraid ) && mood_intensity >= 60 );
+    if( !strong_burst ) {
+        return false;
+    }
+    const std::string cls = ai_classify_label_mood( tag_label, tag_label_manifest_moods );
+    if( cls == "neutral" ) {
+        return false;
+    }
+    // 非 angry/sad/afraid 的强爆发（severe/flip 但心情惯性仍为正向或 calm）：
+    // 标签归类与当前心情同组（happy/warm 互认）时不接管，避免把模型的甜蜜/亲近标签强行切掉
+    if( mood != ai_emotion_mood::angry && mood != ai_emotion_mood::sad &&
+        mood != ai_emotion_mood::afraid ) {
+        const std::string cur = ai_emotion_mood_name( mood );
+        return !( cls == cur || ( cur == "happy" && cls == "warm" ) ||
+                  ( cur == "warm" && cls == "happy" ) );
+    }
+    if( mood == ai_emotion_mood::sad && tag_label == "面无表情" ) {
+        return false;
+    }
+    if( mood == ai_emotion_mood::angry && cls == "angry" ) {
+        return false;
+    }
+    if( mood == ai_emotion_mood::sad && cls == "sad" ) {
+        return false;
+    }
+    if( mood == ai_emotion_mood::afraid && cls == "afraid" ) {
+        return false;
+    }
+    return true;
+}
 
 // ===== 立绘表情驱动（AI 情绪标签）：不依赖 SDL，TILES / 非 TILES 共用 =====
 
@@ -1242,6 +1766,132 @@ void update_dialogue_expression_mood( dialogue_window &d_win, const npc *who )
     d_win.set_expression_mood( word, col );
 }
 
+// 当前屏幕立绘显示状态（按 npc_id 记录槽号/label/来源），用于强爆发冲突判断
+namespace
+{
+struct portrait_display_state {
+    int slot = -1;
+    std::string label;
+    std::string source;
+};
+std::map<int, portrait_display_state> g_current_portrait_state;
+} // namespace
+
+void ai_note_portrait_display( int npc_id, int slot, const std::string &label,
+                               const std::string &source )
+{
+    portrait_display_state st;
+    st.slot = slot;
+    st.label = label;
+    st.source = source;
+    g_current_portrait_state[npc_id] = st;
+}
+
+bool ai_get_portrait_display( int npc_id, int &slot, std::string &label, std::string &source )
+{
+    const auto it = g_current_portrait_state.find( npc_id );
+    if( it == g_current_portrait_state.end() ) {
+        return false;
+    }
+    slot = it->second.slot;
+    label = it->second.label;
+    source = it->second.source;
+    return true;
+}
+
+void ai_clear_portrait_display( int npc_id )
+{
+    g_current_portrait_state.erase( npc_id );
+}
+
+void ai_refresh_portrait_from_settled( dialogue_window &d_win, const npc &who,
+                                       const ai_emotion_poll_notice &n )
+{
+#if defined( TILES )
+    if( !ai_cfg::get_bool( ai_cfg::OPT_AI_MOOD_AUTO_PORTRAIT ) ) {
+        return;
+    }
+    if( !ai_cfg::get_bool( ai_cfg::OPT_MULTI_EXPRESSION ) ) {
+        return;
+    }
+    // 手动预设锁槽最高优先：结算接管不动它（按 C 临时切换走「手动」显示记录，不写 portrait_slot）
+    if( who.ai.portrait_slot >= 0 ) {
+        return;
+    }
+    // 内存里已开始更新的一轮回复时，旧轮次裁判绝不抢立绘
+    if( n.reply_seq > 0 && ai_emotion_has_newer_reply_turn( n.npc_id, n.reply_seq ) ) {
+        return;
+    }
+    npc &npc_ref = const_cast<npc &>( who );
+    const int now_turn = to_turn<int>( calendar::turn );
+    const int turns_per_hour = std::max( 1, to_turns<int>( 1_hours ) );
+    const ai_emotion_load_result lr = ai_emotion_load_via_path( ai_emotion_path( npc_ref ) );
+    ai_emotion_mood mood = n.mood;
+    int intensity = n.mood_intensity;
+    if( lr.status == ai_emotion_load_status::ok &&
+        !ai_emotion_is_from_future( lr.state, now_turn ) ) {
+        const ai_emotion_state pv = ai_emotion_preview_state( lr.state, now_turn, turns_per_hour );
+        mood = pv.mood;
+        intensity = pv.mood_intensity;
+    }
+    const std::string portrait_key = npc_ref.ai.portrait_id.empty()
+                                     ? npc_ref.get_name() : npc_ref.ai.portrait_id;
+    const expression_manifest manifest = load_expression_manifest( portrait_key );
+    const std::vector<expression_slot_info> slots = collect_expression_slot_infos( portrait_key, manifest );
+    if( slots.empty() ) {
+        return;
+    }
+    const int drive_mode = ai_cfg::get_int( ai_cfg::OPT_PORTRAIT_DRIVE_MODE );
+    std::vector<std::string> tag_manifest_moods;
+    if( n.tag_slot >= 0 && !n.tag_label.empty() ) {
+        const int tslot = find_character_expression_slot_by_label( portrait_key, n.tag_label );
+        const auto mit = manifest.slot_moods.find( tslot );
+        if( mit != manifest.slot_moods.end() ) {
+            tag_manifest_moods = mit->second;
+        }
+    }
+    const bool take_over = ai_portrait_should_take_over(
+                               ai_cfg::get_bool( ai_cfg::OPT_AI_MOOD_AUTO_PORTRAIT ),
+                               drive_mode, n.tag_slot, n.tag_label, tag_manifest_moods,
+                               mood, intensity, n.severe_offense, n.flip_angry );
+    if( !take_over ) {
+        return;
+    }
+    // 外部士气余量：不含本项目投影点的真实士气等级
+    static const morale_type morale_ai_emotion( "morale_ai_emotion" );
+    const int ext_morale = npc_ref.get_morale_level_excluding( morale_ai_emotion );
+    const int morale_level = npc_ref.get_morale_level();
+    const int target = ai_pick_mood_portrait_slot( slots, mood, intensity, ext_morale,
+                       morale_level, manifest.default_slot );
+    if( target < 0 ) {
+        return;
+    }
+    int cur_slot = -1;
+    std::string cur_label;
+    std::string cur_source;
+    const int npc_id = npc_ref.getID().get_value();
+    ai_get_portrait_display( npc_id, cur_slot, cur_label, cur_source );
+    if( target == cur_slot && cur_source == "心情" ) {
+        return;
+    }
+    SDL_Texture *tex = get_character_expression( portrait_key, target );
+    if( tex == nullptr ) {
+        return;
+    }
+    if( !ai_portrait_set_temporary_image( d_win, tex ) ) {
+        return;
+    }
+    const std::string label = get_character_expression_label( portrait_key, target );
+    d_win.set_expression_label( format_expression_badge( label, "心情" ) );
+    ai_note_portrait_display( npc_id, target, label, "心情" );
+    ui_manager::redraw();
+#else
+    ( void )d_win;
+    ( void )who;
+    ( void )n;
+#endif
+}
+
 // 按标签切图：命中且槽号变化时拿独占新纹理交给 dialogue_window（它独占销毁），并即时重绘。
 // 返回是否实际切了图；未命中/非 TILES 安静返回 false。
 // who 仅用于切图成功后同步刷新侧栏士气（调用栈内局部指针，绝不跨帧保存）。
@@ -1255,8 +1905,21 @@ bool ai_apply_expression_image( dialogue_window &d_win, const std::string &portr
         return false;
     }
     const int slot = find_character_expression_slot_by_label( portrait_key, label );
-    if( slot < 0 || slot == last_applied_slot ) {
+    if( slot < 0 ) {
         return false;
+    }
+    // 以真实屏幕显示记录为准：只有屏幕当前确实显示着「该 AI 标签的同槽」才早退。
+    // 不能用调用方局部 last_applied_slot 判断——心情接管或按 C 手动切图后它已失真，
+    // 否则切回旧槽会被错误拒绝，还会把显示记录错写成 AI 标签。
+    if( who != nullptr ) {
+        int disp_slot = -1;
+        std::string disp_label;
+        std::string disp_source;
+        if( ai_get_portrait_display( who->getID().get_value(), disp_slot, disp_label, disp_source ) &&
+            disp_source == "AI" && disp_slot == slot ) {
+            last_applied_slot = slot;
+            return false;
+        }
     }
     SDL_Texture *tex = get_character_expression( portrait_key, slot );
     if( tex == nullptr ) {
@@ -1267,8 +1930,9 @@ bool ai_apply_expression_image( dialogue_window &d_win, const std::string &portr
         return false;
     }
     d_win.set_expression_label( format_expression_badge( label, "AI" ) );
-    // 只有拿到合法 who 才刷新士气；默认 nullptr 不得清空侧栏已有的士气显示
     if( who != nullptr ) {
+        ai_note_portrait_display( who->getID().get_value(), slot, label, "AI" );
+        // 只有拿到合法 who 才刷新士气；默认 nullptr 不得清空侧栏已有的士气显示
         update_dialogue_expression_mood( d_win, who );
     }
     ui_manager::redraw();
@@ -1335,6 +1999,7 @@ void dialogue_window::draw_character_sidebar( const std::string &npc_name )
             { " [AI]", "AI" },
             { " [手动]", "手动" },
             { " [士气]", "士气" },
+            { " [心情]", "心情" },
         };
         for( const badge_suffix &b : badge_suffixes ) {
             const std::string suffix = b.suffix;

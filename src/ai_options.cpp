@@ -277,12 +277,16 @@ void options_manager::add_options_ai()
          false );
 
     add( "对话立绘驱动模式", "ai", to_translation( "对话立绘驱动模式" ),
-         to_translation( "「原版士气」按 NPC 士气档位选择表情；「AI 情绪标签」让 AI 在回复开头输出 [[表情:名]] 标签，实时切换对应表情（仅对装了多表情包且有标签的 NPC 生效）。" ),
+         to_translation( "原版士气：立绘按 NPC 当前心情与士气自动选择（若开启“立绘随心情自动切换”）；AI 情绪标签：让 AI 在回复中输出 [[表情:名]] 标签实时切换对应表情。" ),
     {
         { 0, to_translation( "原版士气" ) },
         { 1, to_translation( "AI 情绪标签" ) },
     },
     1, 0 );
+
+    add( "立绘随心情自动切换", "ai", to_translation( "立绘随心情自动切换" ),
+         to_translation( "开启时立绘根据对话心情自动切换；关闭时退回按开局士气选图与 AI 表情标签切图。" ),
+         true );
 
     add( "对话立绘来源角标", "ai", to_translation( "对话立绘来源角标" ),
          to_translation( "开启时在对话窗左上角表情名旁附加 [AI] / [手动] / [士气] 标记；关闭时只显示纯表情名。" ),

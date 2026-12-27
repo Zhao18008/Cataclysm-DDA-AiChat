@@ -17,6 +17,7 @@
 #include "ai_internal.h"
 #include "ai_util.h"
 #include "ai_cfg.h"
+#include "ai_portrait.h"
 #include "calendar.h"
 #include "character.h"
 #include "dialogue_win.h"
@@ -24,11 +25,14 @@
 #include "game.h"
 #include "json_loader.h"
 #include "messages.h"
+#include "morale.h"
 #include "npc.h"
 #include "npc_class.h"
 #include "string_formatter.h"
 #include "translations.h"
 #include "ui_manager.h"
+
+static const morale_type morale_ai_emotion( "morale_ai_emotion" );
 
 namespace
 {
@@ -647,6 +651,16 @@ void ai_emotion_decay( ai_emotion_state &state, int now_turn, int turns_per_hour
         }
         state.mood_reason.clear();
     }
+    // 士气偏移随整小时衰减向当前衰减后目标收敛：calm 归 0，其余每小时最多 ±15
+    if( state.mood == ai_emotion_mood::calm ) {
+        state.morale_offset = 0;
+    } else {
+        const int decayed_want = static_cast<int>( std::round(
+                                     ai_emotion_target_morale_offset( state.mood, state.mood_intensity ) ) );
+        const int step = static_cast<int>( std::min<long long>( 15LL * hours, 1000LL ) );
+        state.morale_offset = clamp_i( state.morale_offset +
+                                       clamp_i( decayed_want - state.morale_offset, -step, step ), -44, 44 );
+    }
     // 冒犯连击每满 2 小时无新冒犯回落 1：用 floor_div_ll 处理 last_offense_turn > last_decay_turn 的负差
     const long long period_off = 2LL * turns_per_hour;
     const long long off_ticks = std::max( 0LL,
@@ -719,10 +733,73 @@ ai_emotion_state ai_emotion_reset_state( int now_turn, int now_day )
     return s;
 }
 
+double ai_emotion_target_morale_offset( ai_emotion_mood m, int intensity )
+{
+    const int v = clamp_i( intensity, 0, 100 );
+    if( m == ai_emotion_mood::calm || v <= 0 ) {
+        return 0.0;
+    }
+    struct anchor {
+        int intensity;
+        double value;
+    };
+    switch( m ) {
+        case ai_emotion_mood::happy:
+        case ai_emotion_mood::warm:
+        case ai_emotion_mood::grateful:
+        case ai_emotion_mood::shy: {
+            static const std::vector<anchor> happy_tbl = { { 35, 12.0 }, { 55, 20.0 }, { 75, 28.0 }, { 100, 34.0 } };
+            static const std::vector<anchor> warm_tbl = { { 35, 10.0 }, { 55, 17.0 }, { 75, 24.0 }, { 100, 30.0 } };
+            static const std::vector<anchor> grateful_tbl = { { 35, 13.0 }, { 55, 22.0 }, { 75, 30.0 }, { 100, 36.0 } };
+            static const std::vector<anchor> shy_tbl = { { 35, 6.0 }, { 55, 12.0 }, { 75, 18.0 }, { 100, 22.0 } };
+            const std::vector<anchor> &tbl = m == ai_emotion_mood::happy ? happy_tbl :
+                                              ( m == ai_emotion_mood::warm ? warm_tbl :
+                                                ( m == ai_emotion_mood::grateful ? grateful_tbl : shy_tbl ) );
+            int prev_i = 0;
+            double prev_v = 0.0;
+            for( const anchor &a : tbl ) {
+                if( v <= a.intensity ) {
+                    return prev_v + ( a.value - prev_v ) *
+                           static_cast<double>( v - prev_i ) / static_cast<double>( a.intensity - prev_i );
+                }
+                prev_i = a.intensity;
+                prev_v = a.value;
+            }
+            return prev_v;
+        }
+        case ai_emotion_mood::annoyed:
+        case ai_emotion_mood::sad:
+        case ai_emotion_mood::angry:
+        case ai_emotion_mood::afraid: {
+            static const std::vector<anchor> annoyed_tbl = { { 35, -10.0 }, { 55, -16.0 }, { 75, -22.0 }, { 100, -28.0 } };
+            static const std::vector<anchor> sad_tbl = { { 35, -12.0 }, { 55, -20.0 }, { 75, -28.0 }, { 100, -35.0 } };
+            static const std::vector<anchor> angry_tbl = { { 35, -15.0 }, { 55, -25.0 }, { 75, -35.0 }, { 100, -44.0 } };
+            static const std::vector<anchor> afraid_tbl = { { 35, -12.0 }, { 55, -21.0 }, { 75, -30.0 }, { 100, -36.0 } };
+            const std::vector<anchor> &tbl = m == ai_emotion_mood::annoyed ? annoyed_tbl :
+                                              ( m == ai_emotion_mood::sad ? sad_tbl :
+                                                ( m == ai_emotion_mood::angry ? angry_tbl : afraid_tbl ) );
+            int prev_i = 0;
+            double prev_v = 0.0;
+            for( const anchor &a : tbl ) {
+                if( v <= a.intensity ) {
+                    return prev_v + ( a.value - prev_v ) *
+                           static_cast<double>( v - prev_i ) / static_cast<double>( a.intensity - prev_i );
+                }
+                prev_i = a.intensity;
+                prev_v = a.value;
+            }
+            return prev_v;
+        }
+        case ai_emotion_mood::calm:
+        default:
+            return 0.0;
+    }
+}
+
 ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
         const npc_opinion &cur_op, const npc_personality &pers,
         const ai_emotion_judge_result &judge_in, int now_turn, int now_day,
-        int turns_per_hour, double scale )
+        int turns_per_hour, double scale, int ext_morale )
 {
     ai_emotion_apply_result res;
     const int p_agg = clamp_i( static_cast<int>( pers.aggression ), -10, 10 );
@@ -738,6 +815,7 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
     scale = clamp_d( scale, 0.0, 2.0 );
 
     ai_emotion_decay( state, now_turn, turns_per_hour );
+    const int off_before = state.morale_offset;
     const ai_emotion_mood mood_before = state.mood;
     const int intensity_before = state.mood_intensity;
     if( now_day != state.daily_window_day ) {
@@ -752,6 +830,26 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
     ai_emotion_judge_result judge = judge_in;
     if( judge.severe_offense ) {
         judge.sincere_apology = false;
+    }
+    // 低好感冷处理：反感/厌恶/憎恨关系下，非走心、非道歉、非 severe 的正向情绪一律压成轻微烦躁
+    bool cold_shoulder = false;
+    if( !judge.severe_offense && !judge.sincere_care && !judge.sincere_apology &&
+        ( judge.mood == ai_emotion_mood::happy || judge.mood == ai_emotion_mood::warm ||
+          judge.mood == ai_emotion_mood::shy || judge.mood == ai_emotion_mood::grateful ) ) {
+        const std::string aff = ai_affection_label( ai_calc_affection( cur_op ) );
+        if( aff == "反感" || aff == "厌恶" || aff == "憎恨" ) {
+            cold_shoulder = true;
+            judge.mood = ai_emotion_mood::annoyed;
+            judge.mood_tier = ai_emotion_mood_tier::slight;
+            if( judge.trust_tier == ai_emotion_opinion_tier::up_slight ||
+                judge.trust_tier == ai_emotion_opinion_tier::up_clear ) {
+                judge.trust_tier = ai_emotion_opinion_tier::none;
+            }
+            if( judge.value_tier == ai_emotion_opinion_tier::up_slight ||
+                judge.value_tier == ai_emotion_opinion_tier::up_clear ) {
+                judge.value_tier = ai_emotion_opinion_tier::none;
+            }
+        }
     }
 
     const int streak_before = state.offense_streak;
@@ -1018,7 +1116,15 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
                                     state.mood == ai_emotion_mood::annoyed ||
                                     state.mood == ai_emotion_mood::sad ||
                                     state.mood == ai_emotion_mood::afraid;
-    if( judge.sincere_apology ) {
+    if( cold_shoulder ) {
+        // 冷处理：不走惯性保留，转为轻微烦躁（25~35）
+        state.mood = ai_emotion_mood::annoyed;
+        if( mood_changed ) {
+            state.mood_intensity = 28;
+        } else {
+            state.mood_intensity = clamp_i( state.mood_intensity - 15, 25, 35 );
+        }
+    } else if( judge.sincere_apology ) {
         // 真诚道歉是纯降温：最优先作用于原负面情绪，不吃同向加成、不被裁判改成其他情绪
         if( neg_apology_before && intensity_before > 0 ) {
             const int cool_extra = judge.anger_tier == ai_emotion_opinion_tier::down_clear ? 15 :
@@ -1061,12 +1167,42 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
             state.mood_intensity = std::max( 25, state.mood_intensity );
         }
     } else {
-        const double tier_val = mood_tier_base( judge.mood_tier );
+        double tier_val = mood_tier_base( judge.mood_tier );
+        // 心境底色 E 温和调制新刺激基准（不乘残余强度；severe 不调制）
+        if( !severe ) {
+            const bool neg_stim = judge.mood == ai_emotion_mood::annoyed ||
+                                  judge.mood == ai_emotion_mood::angry ||
+                                  judge.mood == ai_emotion_mood::sad ||
+                                  judge.mood == ai_emotion_mood::afraid;
+            const bool pos_stim = judge.mood == ai_emotion_mood::happy ||
+                                  judge.mood == ai_emotion_mood::warm ||
+                                  judge.mood == ai_emotion_mood::shy ||
+                                  judge.mood == ai_emotion_mood::grateful;
+            if( neg_stim ) {
+                if( ext_morale >= 20 ) {
+                    tier_val *= 0.85;
+                }
+                if( ext_morale <= -20 ) {
+                    tier_val *= 1.15;
+                }
+                if( ai_affection_label( ai_calc_affection( cur_op ) ) == "充满爱意" ) {
+                    tier_val *= 0.90;
+                }
+            } else if( pos_stim && !light_praise ) {
+                if( judge.sincere_care && ext_morale < 0 ) {
+                    tier_val *= 1.10;
+                }
+                if( !judge.sincere_care && ext_morale <= -20 ) {
+                    tier_val *= 0.80;
+                }
+            }
+        }
         if( mood_changed ) {
-            state.mood_intensity = clamp_i( static_cast<int>( tier_val ), 0, 100 );
+            state.mood_intensity = clamp_i( static_cast<int>( std::lround( tier_val ) ), 0, 100 );
         } else {
             state.mood_intensity = clamp_i(
-                static_cast<int>( std::max( static_cast<double>( state.mood_intensity ), tier_val ) ) +
+                static_cast<int>( std::max( static_cast<double>( state.mood_intensity ),
+                                            std::round( tier_val ) ) ) +
                 tier_bonus( judge.mood_tier ), 0, 100 );
         }
         state.mood = judge.mood;
@@ -1080,6 +1216,20 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
             state.mood_reason = judge.reason;
         } else if( mood_changed ) {
             state.mood_reason.clear();
+        }
+    }
+
+    // 士气偏移推进：calm 归 0；severe 或翻脸当轮直接落目标（豁免限步）；其余每轮最多 ±15
+    if( state.mood == ai_emotion_mood::calm ) {
+        state.morale_offset = 0;
+    } else {
+        const int want = static_cast<int>( std::round(
+                              ai_emotion_target_morale_offset( state.mood, state.mood_intensity ) ) );
+        if( judge.severe_offense || res.should_make_angry ) {
+            state.morale_offset = clamp_i( want, -44, 44 );
+        } else {
+            state.morale_offset = clamp_i( off_before +
+                                           clamp_i( want - off_before, -15, 15 ), -44, 44 );
         }
     }
 
@@ -1149,6 +1299,33 @@ ai_emotion_apply_result ai_emotion_apply_judge( ai_emotion_state &state,
         }
     }
     return res;
+}
+
+npc_opinion ai_emotion_apply_stale_ledger( ai_emotion_state &state, const npc_opinion &cur_op,
+        const npc_personality &pers, const ai_emotion_judge_result &judge,
+        int now_turn, int now_day, int turns_per_hour, double scale, int ext_morale )
+{
+    if( scale <= 0.0 ) {
+        return npc_opinion{};
+    }
+    ai_emotion_state tmp = state;
+    const ai_emotion_apply_result tres = ai_emotion_apply_judge(
+            tmp, cur_op, pers, judge, now_turn, now_day, turns_per_hour, scale, ext_morale );
+    if( tres.scale_frozen ) {
+        return npc_opinion{};
+    }
+    if( now_day != state.daily_window_day ) {
+        state.daily_window_day = now_day;
+        state.daily_delta_trust = 0;
+        state.daily_delta_value = 0;
+        state.daily_delta_fear = 0;
+        state.daily_delta_anger = 0;
+    }
+    state.daily_delta_trust = clamp_i( state.daily_delta_trust + tres.delta.trust, -4, 4 );
+    state.daily_delta_value = clamp_i( state.daily_delta_value + tres.delta.value, -4, 4 );
+    state.daily_delta_fear = clamp_i( state.daily_delta_fear + tres.delta.fear, -3, 3 );
+    state.daily_delta_anger = clamp_i( state.daily_delta_anger + tres.delta.anger, -2, 3 );
+    return tres.delta;
 }
 
 std::string ai_emotion_format_prompt_section( const ai_emotion_state &state,
@@ -1286,6 +1463,8 @@ ai_emotion_state ai_emotion_parse_text( const std::string &text )
             }
         } else if( em_key_value( t, "情绪强度", val ) ) {
             st.mood_intensity = clamp_i( ai_parse_first_int( val, &ok ), 0, 100 );
+        } else if( em_key_value( t, "士气偏移", val ) ) {
+            st.morale_offset = clamp_i( ai_parse_first_int( val, &ok ), -44, 44 );
         } else if( em_key_value( t, "情绪来由", val ) ) {
             st.mood_reason = em_clip( val, k_reason_max_chars );
         } else if( em_key_value( t, "情绪回合", val ) ) {
@@ -1368,6 +1547,7 @@ std::string ai_emotion_serialize_text( const ai_emotion_state &state,
     out << "# 格式版本: 1\n";
     out << "情绪: " << ai_emotion_mood_name( state.mood ) << "\n";
     out << "情绪强度: " << ( state.mood == ai_emotion_mood::calm ? 0 : state.mood_intensity ) << "\n";
+    out << "士气偏移: " << state.morale_offset << "\n";
     out << "情绪来由: " << em_clip( state.mood_reason, k_reason_max_chars ) << "\n";
     out << "情绪回合: " << state.mood_turn << "\n";
     out << "衰减回合: " << state.last_decay_turn << "\n";
@@ -1540,6 +1720,8 @@ struct ai_emotion_channel {
     ai_emotion_flight inflight;
     ai_emotion_ui_status ui;
     std::string pending_ui_notice;   // 每会话一次提示（如检测到未来记录回档），由下次 poll 抛出
+    int next_reply_seq = 0;          // 本进程内已分配的最大回复序号（只存内存，不落盘）
+    int last_settled_reply_seq = 0;  // 已入账的最新一轮 reply_seq 水位
 };
 
 // key 为 npc_id.get_value()，只存 character_id 与纯数据，绝不缓存裸 npc*
@@ -1816,13 +1998,55 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
         }
         return;
     }
-    // 防重放：按任务发生回合归属时间（job.turn），早于上次已结算回合的迟到结果直接丢弃本条
-    if( job.turn < lr.state.last_eval_turn ) {
-        notice.rollback_blocked = true;
-        notice.superseded_drop = true;   // 正常并发丢弃，非读档回退：派发层静默，不吓玩家
-        notice.text = job.npc_name + "：本轮评估结果已过期（已有更新的对话完成结算），已丢弃";
-        em_log_line( string_format( "[情绪评估] 过期任务丢弃：job.turn=%d < last_eval_turn=%d（%s）",
-                                    job.turn, lr.state.last_eval_turn, job.npc_name ) );
+    // 过期判定：纯内存水位比较；无 reply_seq 的旧路径退回 job.turn 比较
+    const bool stale_job = job.reply_seq > 0
+                           ? ( ch.last_settled_reply_seq > 0 && job.reply_seq < ch.last_settled_reply_seq )
+                           : ( job.turn < lr.state.last_eval_turn );
+
+    const double scale = static_cast<double>( ai_cfg::get_float( ai_cfg::OPT_EMOTION_SCALE ) );
+    const int turns_per_hour = std::max( 1, to_turns<int>( 1_hours ) );
+    const int job_day = job.day > 0 ? job.day : to_days<int>( time_point::from_turn( job.turn ) - calendar::turn_zero );
+    const int ext_morale_now = who->get_morale_level_excluding( morale_ai_emotion );
+
+    if( stale_job ) {
+        // 过期轮次：只入账四维 delta，不改当前心情/偏移/余数槽/立绘，不翻脸不预警
+        ai_emotion_state st = lr.state;
+        const npc_opinion delta = ai_emotion_apply_stale_ledger(
+                                      st, who->op_of_u, who->personality, judge, job.turn, job_day,
+                                      turns_per_hour, scale, ext_morale_now );
+        const ai_file_stamp_snapshot *stamp_ptr = lr.status == ai_emotion_load_status::ok ? &lr.stamp : nullptr;
+        const std::string *raw_ptr = lr.status == ai_emotion_load_status::ok ? &lr.raw_text : nullptr;
+        if( !ai_emotion_save_via_path( path, st, who->get_name(), job.npc_id.get_value(),
+                                       stamp_ptr, raw_ptr, lr.status == ai_emotion_load_status::ok,
+                                       false, true ) ) {
+            notice.io_error = true;
+            fail( "情绪记录文件刚被外部改动，未覆盖你的修改" );
+            return;
+        }
+        who->op_of_u += delta;
+        em_log_line( string_format( "[情绪评估] 过期任务只入账四维：job.reply_seq=%d < settled=%d（%s）",
+                                    job.reply_seq, ch.last_settled_reply_seq, job.npc_name ) );
+        ch.ui.last_error.clear();
+        ch.ui.state = ai_emotion_ui_status::idle;
+        notice.settled = true;
+        notice.stale_ledger_only = true;
+        notice.superseded_drop = false;
+        notice.has_change = delta.trust != 0 || delta.value != 0 ||
+                            delta.fear != 0 || delta.anger != 0;
+        notice.mood = st.mood;
+        notice.mood_intensity = st.mood_intensity;
+        notice.mood_reason = st.mood_reason;
+        notice.delta_trust = delta.trust;
+        notice.delta_value = delta.value;
+        notice.delta_fear = delta.fear;
+        notice.delta_anger = delta.anger;
+        notice.warning_level = 0;
+        notice.triggered_hostile = false;
+        notice.flip_angry = false;
+        notice.severe_offense = false;
+        notice.reply_seq = job.reply_seq;
+        notice.tag_slot = -1;
+        notice.tag_label.clear();
         if( out_notices ) {
             out_notices->push_back( notice );
         }
@@ -1830,11 +2054,8 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
     }
 
     ai_emotion_state st = lr.state;
-    const double scale = static_cast<double>( ai_cfg::get_float( ai_cfg::OPT_EMOTION_SCALE ) );
-    const int turns_per_hour = std::max( 1, to_turns<int>( 1_hours ) );
-    const int job_day = job.day > 0 ? job.day : to_days<int>( time_point::from_turn( job.turn ) - calendar::turn_zero );
     const ai_emotion_apply_result res = ai_emotion_apply_judge(
-        st, who->op_of_u, who->personality, judge, job.turn, job_day, turns_per_hour, scale );
+        st, who->op_of_u, who->personality, judge, job.turn, job_day, turns_per_hour, scale, ext_morale_now );
     if( res.scale_frozen || scale <= 0.0 ) {
         em_log_line( "[情绪评估] 变化倍率为 0，冻结结算：" + job.npc_name );
         notice.text = job.npc_name + "：情绪变化倍率为 0，本次未改动";
@@ -1857,7 +2078,10 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
     }
 
     who->op_of_u += res.delta;
-    // 本轮情绪变化立即投影进原版 morale（官方简中「心情」），翻脸也照常写入（生气 -35 对应翻脸）
+    if( job.reply_seq > 0 ) {
+        ch.last_settled_reply_seq = job.reply_seq;
+    }
+    // 本轮情绪变化立即投影进原版 morale（官方简中「心情」），翻脸也照常写入
     ai_emotion_sync_npc_morale( *who, st, now_turn );
     if( res.should_make_angry ) {
         em_turn_hostile_peaceful( *who );
@@ -1870,6 +2094,12 @@ void em_settle_completed( ai_emotion_channel &ch, const ai_emotion_job &job,
     ch.ui.last_warning_level = res.warning_level;
 
     notice.settled = true;
+    notice.stale_ledger_only = false;
+    notice.severe_offense = judge.severe_offense;
+    notice.flip_angry = res.should_make_angry;
+    notice.reply_seq = job.reply_seq;
+    notice.tag_slot = job.tag_slot;
+    notice.tag_label = job.tag_label;
     notice.has_change = res.has_change;
     notice.warning_level = res.warning_level;
     notice.mood = st.mood;
@@ -2247,80 +2477,26 @@ std::string ai_emotion_sidebar_text( const ai_emotion_state &state, int now_turn
     return ai_emotion_mood_word( decayed );
 }
 
-int ai_emotion_morale_bonus( ai_emotion_mood m, int intensity )
-{
-    const int v = clamp_i( intensity, 0, 100 );
-    if( m == ai_emotion_mood::calm || v <= 0 ) {
-        return 0;
-    }
-    const int tier = v < 30 ? 0 : ( v < 60 ? 1 : 2 );
-    switch( m ) {
-        case ai_emotion_mood::happy:
-        case ai_emotion_mood::warm: {
-            static const int vals[3] = { 8, 16, 25 };
-            return vals[tier];
-        }
-        case ai_emotion_mood::grateful: {
-            static const int vals[3] = { 10, 18, 28 };
-            return vals[tier];
-        }
-        case ai_emotion_mood::shy: {
-            static const int vals[3] = { 5, 10, 16 };
-            return vals[tier];
-        }
-        case ai_emotion_mood::sad:
-        case ai_emotion_mood::annoyed:
-        case ai_emotion_mood::afraid: {
-            static const int vals[3] = { -8, -16, -25 };
-            return vals[tier];
-        }
-        case ai_emotion_mood::angry: {
-            static const int vals[3] = { -12, -24, -35 };
-            return vals[tier];
-        }
-        case ai_emotion_mood::calm:
-        default:
-            return 0;
-    }
-}
-
-int ai_emotion_morale_duration_hours( int intensity )
-{
-    const int v = clamp_i( intensity, 0, 100 );
-    if( v <= 0 ) {
-        return 1;
-    }
-    // 向上取整对齐每小时 -15 强度：1..15 -> 1 小时，16..30 -> 2 小时，91..100 -> 7 小时
-    return clamp_i( ( v + 14 ) / 15, 1, 7 );
-}
-
 void ai_emotion_sync_npc_morale( npc &who, const ai_emotion_state &state, int now_turn )
 {
-    static const morale_type morale_feeling_good( "morale_feeling_good" );
-    static const morale_type morale_feeling_bad( "morale_feeling_bad" );
-    // 每次先清旧投影：杜绝异号残余互相抵扣与同号 sqrt 滚雪球
-    who.rem_morale( morale_feeling_good );
-    who.rem_morale( morale_feeling_bad );
-    if( !ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
+    // 总开关关闭或未来记录：先清掉自身投影点再返回，防残留旧投影
+    if( !ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ||
+        ai_emotion_is_from_future( state, now_turn ) ) {
+        who.rem_morale( morale_ai_emotion );
         return;
     }
-    if( ai_emotion_is_from_future( state, now_turn ) ) {
+    const ai_emotion_state pv = ai_emotion_preview_state( state, now_turn, turns_per_hour_hint() );
+    const int eff_off = pv.mood == ai_emotion_mood::calm ? 0 : pv.morale_offset;
+    if( eff_off == 0 ) {
+        who.rem_morale( morale_ai_emotion );
         return;
     }
-    const ai_emotion_state decayed = ai_emotion_preview_state( state, now_turn, turns_per_hour_hint() );
-    if( decayed.mood == ai_emotion_mood::calm ) {
-        return;
+    const int b = who.calc_morale_bonus_for_delta( morale_ai_emotion, eff_off );
+    who.rem_morale( morale_ai_emotion );
+    if( b != 0 ) {
+        // decay_start = duration = 24h：到期前不自行衰减；capped=true 直接落 bonus
+        who.add_morale( morale_ai_emotion, b, b, 24_hours, 24_hours, true );
     }
-    const int bonus = ai_emotion_morale_bonus( decayed.mood, decayed.mood_intensity );
-    if( bonus == 0 ) {
-        return;
-    }
-    const int hours = ai_emotion_morale_duration_hours( decayed.mood_intensity );
-    const time_duration dur = time_duration::from_hours( hours );
-    // decay_start = duration：到期前不自行衰减，避免与原版每分钟 update_morale 双重扣减；
-    // capped=true 直接落 bonus，max_bonus 必须与 bonus 同号（内部 same_sign 判断）。
-    who.add_morale( bonus > 0 ? morale_feeling_good : morale_feeling_bad, bonus, bonus,
-                    dur, dur, true );
 }
 
 ai_emotion_sidebar_mood ai_emotion_sidebar_mood_display( bool enabled, bool status_ok, bool is_future,
@@ -2329,8 +2505,13 @@ ai_emotion_sidebar_mood ai_emotion_sidebar_mood_display( bool enabled, bool stat
 {
     ai_emotion_sidebar_mood out;
     if( enabled && status_ok && !is_future ) {
-        out.word = ai_emotion_mood_word_with_degree( mood, intensity );
-        out.color = ai_emotion_color_for( mood );
+        if( mood == ai_emotion_mood::calm ) {
+            out.word = morale_word( morale_level );
+            out.color = morale_word_color( morale_level );
+        } else {
+            out.word = ai_emotion_mood_word_with_degree( mood, intensity );
+            out.color = ai_emotion_color_for( mood );
+        }
     } else {
         out.word = morale_word( morale_level );
         out.color = morale_word_color( morale_level );
@@ -2376,7 +2557,19 @@ void ai_emotion_dialogue_mood_display( const npc *who, std::string &word, nc_col
     color = d.color;
 }
 
-void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::string &npc_reply )
+int ai_emotion_begin_reply_turn( character_id npc_id )
+{
+    ai_emotion_channel &ch = g_emotion_channels[npc_id.get_value()];
+    return ++ch.next_reply_seq;
+}
+
+bool ai_emotion_has_newer_reply_turn( character_id npc_id, int seq )
+{
+    return seq < g_emotion_channels[npc_id.get_value()].next_reply_seq;
+}
+
+void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::string &npc_reply,
+                         int reply_seq, int tag_slot, const std::string &tag_label )
 {
     if( !ai_cfg::get_bool( ai_cfg::OPT_EMOTION_ENABLED ) ) {
         return;
@@ -2488,6 +2681,9 @@ void ai_emotion_enqueue( npc &who, const std::string &player_msg, const std::str
     job.npc_reply = em_clip( npc_reply, 800 );
     job.context_summary = context_summary;
     job.recent_turns = std::move( bg_rounds );
+    job.reply_seq = reply_seq > 0 ? reply_seq : ai_emotion_begin_reply_turn( who.getID() );
+    job.tag_slot = tag_slot;
+    job.tag_label = tag_label;
 
     ai_emotion_channel &ch = g_emotion_channels[key];
 
@@ -2591,6 +2787,7 @@ void ai_emotion_poll( std::vector<ai_emotion_poll_notice> *out_notices )
             notice.npc_id = finished_job.npc_id;
             notice.npc_name = finished_job.npc_name;
             notice.npc_is_male = finished_job.npc_is_male;
+            notice.reply_seq = finished_job.reply_seq;
             notice.failed = true;
             ch.ui.state = ai_emotion_ui_status::failed;
             ch.ui.last_error = nres.error_message.empty() ? "网络错误" : nres.error_message;
@@ -2787,28 +2984,43 @@ void ai_emotion_pump_and_dispatch( dialogue_window *d_win, character_id active_n
                 *close_current_dialogue = true;
             }
         } else if( n.settled ) {
-            // 侧栏缓存文本刷新
-            if( in_window ) {
-                ai_emotion_refresh_sidebar_text( *d_win, n );
-                // 正文只在预警/翻脸时写原版旁白风短句；普通情绪与数值变化交给台词、表情与侧栏
-                if( n.triggered_hostile ) {
-                    d_win->add_to_history(
-                        string_format( _( "%s已经无法再忍受你，不愿再跟你继续交谈了。" ),
-                                       n.npc_is_male ? "他" : "她" ), c_light_red );
-                } else if( n.warning_level == 2 ) {
-                    d_win->add_to_history(
-                        string_format( _( "你看得出，%s已经快按捺不住火气，到了忍耐的极限。" ),
-                                       n.npc_is_male ? "他" : "她" ), c_light_red );
-                } else if( n.warning_level == 1 ) {
-                    d_win->add_to_history(
-                        string_format( _( "你看得出，%s正在竭力压着火气。" ),
-                                       n.npc_is_male ? "他" : "她" ), c_yellow );
+            if( n.stale_ledger_only ) {
+                // 过期轮次已只入账四维 delta：不改当前心情词、不切立绘、不写旁白；仅同步侧栏关系分
+                if( in_window ) {
+                    npc *who = g != nullptr ? g->find_npc( n.npc_id ) : nullptr;
+                    if( who != nullptr ) {
+                        d_win->set_affection_score( ai_calc_affection( who->op_of_u ) );
+                    }
                 }
-            } else if( n.has_change || n.warning_level > 0 || n.triggered_hostile ) {
-                add_msg( "%s", n.text.c_str() );
-                if( n.triggered_hostile ) {
-                    add_msg( m_bad, _( "%s 与你翻脸了！（若正畏惧逃跑，退避结束后若仍愤怒仍会避开你）" ),
-                             n.npc_name.c_str() );
+            } else {
+                // 侧栏缓存文本刷新
+                if( in_window ) {
+                    ai_emotion_refresh_sidebar_text( *d_win, n );
+                    npc *who = g != nullptr ? g->find_npc( n.npc_id ) : nullptr;
+                    if( who != nullptr ) {
+                        ai_refresh_portrait_from_settled( *d_win, *who, n );
+                        d_win->set_affection_score( ai_calc_affection( who->op_of_u ) );
+                    }
+                    // 正文只在预警/翻脸时写原版旁白风短句；普通情绪与数值变化交给台词、表情与侧栏
+                    if( n.triggered_hostile ) {
+                        d_win->add_to_history(
+                            string_format( _( "%s已经无法再忍受你，不愿再跟你继续交谈了。" ),
+                                           n.npc_is_male ? "他" : "她" ), c_light_red );
+                    } else if( n.warning_level == 2 ) {
+                        d_win->add_to_history(
+                            string_format( _( "你看得出，%s已经快按捺不住火气，到了忍耐的极限。" ),
+                                           n.npc_is_male ? "他" : "她" ), c_light_red );
+                    } else if( n.warning_level == 1 ) {
+                        d_win->add_to_history(
+                            string_format( _( "你看得出，%s正在竭力压着火气。" ),
+                                           n.npc_is_male ? "他" : "她" ), c_yellow );
+                    }
+                } else if( n.has_change || n.warning_level > 0 || n.triggered_hostile ) {
+                    add_msg( "%s", n.text.c_str() );
+                    if( n.triggered_hostile ) {
+                        add_msg( m_bad, _( "%s 与你翻脸了！（若正畏惧逃跑，退避结束后若仍愤怒仍会避开你）" ),
+                                 n.npc_name.c_str() );
+                    }
                 }
             }
         }

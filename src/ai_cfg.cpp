@@ -50,6 +50,7 @@ const char *const OPT_SHOW_TOKEN_USAGE = "对话界面显示消耗的Token数量
 const char *const OPT_RECENT_MESSAGES = "AI近期见闻条数";
 const char *const OPT_GENERATE_PORTRAIT = "AI生成NPC立绘";
 const char *const OPT_PORTRAIT_DRIVE_MODE = "对话立绘驱动模式";
+const char *const OPT_AI_MOOD_AUTO_PORTRAIT = "立绘随心情自动切换";
 const char *const OPT_PORTRAIT_BADGE = "对话立绘来源角标";
 const char *const OPT_EXPRESSION_HISTORY = "AI表情历史注入条数";
 const char *const OPT_SHOW_SPECIAL_NPC_IMAGE = "显示特殊NPC的图片";
